@@ -90,4 +90,51 @@ passes `Catalog.validate()` and gettext. `DeltaCatalog` optionally owns and
 closes a base opened from a path via `close()` or the context manager
 protocol; file objects supplied by the caller remain theirs.
 
+## Sealed archive recovery
+
+When the structural pages at the start of an MO are unreadable, `Catalog` can
+no longer open the catalog even though later translation pages survive.
+`seal_archive(source)` snapshots a complete, healthy revision-0 MO (the same
+fixed layout and limits as `build_delta`, original keys at most 255 bytes and
+an optional `b""` metadata row of at most 4 KiB including its terminator) into
+a trusted index and returns its bytes. The index stores the original keys,
+each translation's location and an integrity credential for every 4 KiB page
+of the value pool, but never a translation or a reversible encoding of one;
+the whole index is itself authenticated by a BLAKE2b digest. The source
+stream belongs to the caller and is never closed.
+
+```python
+from catalog import ArchiveRecovery, seal_archive
+
+index = seal_archive(open("catalog.mo", "rb"))   # bytes, kept offline
+recovery = ArchiveRecovery(index, [copy_a, copy_b])
+recovery.inspect(b"menu")          # {unqualified key: value, b"": ..., None}
+recovery.export(b"menu", "out.mo") # True only when the context is whole
+```
+
+`ArchiveRecovery(index, copies)` takes two read-only copies of the exact
+sealed image, each exposing `size` and `read_at(offset, n)` with normal
+positive short reads allowed. Media faults are aligned to 4 KiB pages from
+the start of the file: a bad page raises `OSError` or ends early inside the
+page and is treated as missing. A page is trusted only when a copy returns
+the complete bytes whose credential the index sealed, so a silently altered
+page is rejected and, when the other copy is intact, healed. A jointly
+missing page makes every translation covering it unrecoverable.
+
+`inspect(context)` returns a dict of all original keys in that non-empty
+context with the context prefix removed. Values are the recovered raw
+translation bytes, an explicit empty translation is `b""`, a known but
+unrecoverable value is `None`, and keys absent from the archive never appear;
+an unknown context yields `{}`. A context is capped at 1024 entries and 160
+KiB of translation bytes including terminators; exceeding either raises
+`ValueError`.
+
+`export(context, dest)` returns `True` and writes a standalone, independently
+readable MO in the sealed image's byte order, containing only that context's
+qualified keys plus the original global metadata row (omitted when the
+archive had none), only when every context translation and the metadata are
+recoverable. Any gap, damaged metadata or unknown context returns `False` and
+leaves an existing destination path untouched.
+
+
 

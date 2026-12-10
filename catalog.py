@@ -17,14 +17,26 @@ When every batch on an older history version is closed, that version is
 reclaimed immediately.  Once only the current version remains, it is rebuilt
 in the same order as a standalone publish (compaction), so the retained
 footprint converges to that of a single freshly published catalog.
+
+Sealed archive indexes (``seal_archive`` / ``ArchiveRecovery``) solve the
+separate problem of an MO whose opening structure is gone on both offline
+copies.  The seal stores original keys, translation locations and a keyed
+BLAKE2b credential per 4 KiB value-pool page -- never the translations --
+under one authenticating digest.  Recovery trusts a page only when a copy
+returns the exact sealed bytes, heals silent per-page divergence across the
+two copies, reports jointly missing pages as unrecoverable values and can
+re-export a single complete context as an independent MO.
 """
 
+import bisect
 import hashlib
+import hmac
 import io
 import mmap
 import os
 import struct
 import tempfile
+from array import array
 from collections import OrderedDict
 from _thread import allocate_lock
 
@@ -1447,3 +1459,582 @@ class DeltaCatalog:
     def __exit__(self, exc_type, exc, tb):
         self.close()
         return False
+
+
+# ---------------------------------------------------------------------------
+# Sealed archive indexes and two-copy recovery
+#
+# ``seal_archive`` snapshots a complete, healthy MO into a self-contained
+# trusted index.  The index stores original keys, the location of every
+# translation and integrity credentials (BLAKE2b page digests) for the
+# underlying image, but never the translations themselves or any reversible
+# encoding of them.  ``ArchiveRecovery`` later reconstructs translations from
+# two degraded read-only copies of that exact image: the copies' header
+# pages may be gone, and each needed 4 KiB page is trusted only when a copy
+# returns the exact full byte string whose digest the index sealed.
+#
+# Index layout (all integers little endian; a BLAKE2b keyed digest covers
+# every index byte except the 32-byte digest field):
+#
+#   64-byte header, then
+#   n_pages * 16-byte page records, then
+#   n_entries * 16-byte entry records, then
+#   key bytes, tightly packed in entry order.
+# ---------------------------------------------------------------------------
+
+ARCHIVE_MAGIC = b"MOSEAL01"
+_ARCHIVE_VERSION = 1
+_ARCHIVE_HEADER_SIZE = 64
+_ARCHIVE_ENTRY_RECORD = 12
+_ARCHIVE_DIGEST = 32
+_ARCHIVE_CREDENTIAL = 8
+_ARCHIVE_PAGE = 4096
+_ARCHIVE_MAX_KEY = 255
+_ARCHIVE_MAX_METADATA = 4096
+_MAX_CONTEXT_LINES = 1024
+_MAX_CONTEXT_VALUE_BYTES = 160 * 1024
+
+
+def _check_sealed_key(raw):
+    """Validate the key shape accepted by ``Catalog.lookup``.
+
+    Allowed forms are an unqualified singular key (no NUL, no EOT) or a
+    context-qualified key ``context + b'\\x04' + key`` with both sides
+    non-empty; the empty key is reserved for the global metadata row.
+    """
+    if not isinstance(raw, (bytes, bytearray)):
+        raise InvalidCatalog("MO keys must be bytes")
+    raw = bytes(raw)
+    if b"\x00" in raw:
+        raise InvalidCatalog("MO keys must be NUL free")
+    if len(raw) > _ARCHIVE_MAX_KEY:
+        raise InvalidCatalog("MO original key exceeds 255 bytes")
+    if not raw:
+        return
+    sep = raw.find(b"\x04")
+    if sep < 0:
+        return
+    if sep == 0 or sep == len(raw) - 1 or raw.find(b"\x04", sep + 1) >= 0:
+        raise InvalidCatalog("MO context key is not a context EOT key pair")
+
+
+def seal_archive(source):
+    """Seal a complete, healthy revision-0 MO and return its trusted index.
+
+    The input must satisfy the same fixed layout as ``build_delta``: up to
+    24 MiB / 180032 entries, either byte order, no hash table, tightly packed
+    key and translation pools, original keys at most 255 bytes, translations
+    at most the regular 1 MiB per-entry limit, and an optional ``b""`` global
+    metadata row of at most 4 KiB including its terminator.  Keys must use
+    only the unqualified or context-qualified singular shapes accepted by
+    ``Catalog.lookup``.  Anything else raises :class:`InvalidCatalog`.
+
+    The stream belongs to the caller and is never closed; a stream opened by
+    this function (path or raw bytes input) is closed before returning.
+    """
+    handle, closer = _normalize_source(source)
+    try:
+        catalog = handle if isinstance(handle, Catalog) else Catalog(handle)
+        if catalog.size > MAX_CATALOG_SIZE:
+            raise InvalidCatalog("MO exceeds 24 MiB")
+        if catalog.count > MAX_CATALOG_ENTRIES:
+            raise InvalidCatalog("MO entry count exceeds 180032")
+        _check_delta_input(catalog)
+        catalog.validate()
+        order = catalog.order
+        count = catalog.count
+
+        total_pages = (catalog.size + _ARCHIVE_PAGE - 1) // _ARCHIVE_PAGE
+        # The translation pool is tightly packed in table order and ends at
+        # EOF, so its start is the offset of the first value descriptor.
+        # An empty catalog has no value pool at all.
+        if count:
+            _first_len, value_region_start = struct.unpack(
+                order + "2I", catalog.read(catalog.values, 8))
+            base_page = value_region_start // _ARCHIVE_PAGE
+        else:
+            value_region_start = catalog.size
+            base_page = total_pages
+        if base_page > 0xFFFF:
+            raise InvalidCatalog("MO value pool starts beyond 65535 pages")
+        seen_pages = set()
+        entry_records = bytearray()
+        key_blob = bytearray()
+        meta_index = 0xFFFFFFFF
+        total_value_bytes = 0
+
+        for index in range(count):
+            key = catalog.entry(catalog.keys, index)
+            value = catalog.entry(catalog.values, index)
+            if len(value) > _DELTA_MAX_ENTRY:
+                raise InvalidCatalog("MO translation exceeds 1 MiB")
+            _check_sealed_key(key)
+            if not key:
+                if meta_index != 0xFFFFFFFF:
+                    raise InvalidCatalog("duplicate empty MO key")
+                if len(value) + 1 > _ARCHIVE_MAX_METADATA:
+                    raise InvalidCatalog("global metadata exceeds 4 KiB")
+                meta_index = index
+            length, value_offset = struct.unpack(
+                order + "2I",
+                catalog.read(catalog.values + 8 * index, 8))
+            if length != len(value):
+                raise InvalidCatalog("MO translation length mismatch")
+            span_end = value_offset + length + 1
+            if value_offset < value_region_start or span_end > catalog.size:
+                raise InvalidCatalog("MO translation lies outside the value pool")
+            start_page = value_offset // _ARCHIVE_PAGE
+            end_page = (span_end - 1) // _ARCHIVE_PAGE
+            if end_page >= total_pages or start_page > 0xFFFF:
+                raise InvalidCatalog("MO translation page range is invalid")
+            entry_records.extend(struct.pack(
+                "<IIHH", len(key), length,
+                start_page - base_page, value_offset % _ARCHIVE_PAGE))
+            key_blob.extend(key)
+            total_value_bytes += length + 1
+            for page in range(start_page, end_page + 1):
+                seen_pages.add(page)
+
+        # Tight packing to EOF means the value pages are the image suffix.
+        if seen_pages != set(range(base_page, total_pages)):
+            raise InvalidCatalog("MO value pool pages are not contiguous")
+        n_pages = len(seen_pages)
+        # A random-looking per-archive key makes the short per-page
+        # credentials unforgeable without the trusted index.
+        master_key = hashlib.blake2b(
+            b"archive-page-key" + struct.pack("<I", count)
+            + struct.pack("<I", base_page) + struct.pack("<I", total_pages)
+            + struct.pack("<I", catalog.size),
+            digest_size=_ARCHIVE_DIGEST).digest()
+        # Value pages are the contiguous suffix [base_page, total_pages), so
+        # local page id is the blob index and no per-page length table is
+        # needed; only 8 credential bytes per page are stored.
+        credential_blob = bytearray()
+        for local in range(n_pages):
+            page = base_page + local
+            start = page * _ARCHIVE_PAGE
+            block = catalog.read(
+                start, min(_ARCHIVE_PAGE, catalog.size - start))
+            credential_blob.extend(hashlib.blake2b(
+                block, key=master_key,
+                digest_size=_ARCHIVE_CREDENTIAL).digest())
+
+        credential_end = _ARCHIVE_HEADER_SIZE + n_pages * _ARCHIVE_CREDENTIAL
+        entry_end = credential_end + count * _ARCHIVE_ENTRY_RECORD
+        key_blob_start = entry_end
+        header = bytearray(_ARCHIVE_HEADER_SIZE)
+        header[0:8] = ARCHIVE_MAGIC
+        header[8] = _ARCHIVE_VERSION
+        header[9] = 0 if order == "<" else 1
+        struct.pack_into("<I", header, 12, count)
+        struct.pack_into("<I", header, 16, n_pages)
+        struct.pack_into("<I", header, 20, meta_index)
+        struct.pack_into("<I", header, 24, base_page)
+        struct.pack_into("<I", header, 28, total_pages)
+        struct.pack_into("<I", header, 32, key_blob_start)
+        struct.pack_into("<I", header, 36, len(key_blob))
+        struct.pack_into("<I", header, 40, total_value_bytes)
+        struct.pack_into("<I", header, 44, catalog.size)
+        # bytes [48, 64) stay zero (reserved)
+
+        body = bytes(header) + bytes(credential_blob) + \
+            bytes(entry_records) + bytes(key_blob)
+        if len(body) != key_blob_start + len(key_blob):
+            raise InvalidCatalog("internal archive index layout error")
+        # The outer digest authenticates the whole trusted index and locks
+        # the derived page credential key to exactly this index.
+        digest = hashlib.blake2b(
+            body, digest_size=_ARCHIVE_DIGEST).digest()
+        return digest + body
+    finally:
+        if closer is not None:
+            closer()
+
+
+class _ArchiveIndex:
+    """Parsed, integrity-verified view of a sealed archive index."""
+
+    __slots__ = ("order", "count", "n_pages", "meta_index", "base_page",
+                 "total_pages", "image_size", "master_key",
+                 "credential_blob", "_page_length", "key_lengths",
+                 "value_lengths", "value_pages", "value_skips",
+                 "key_starts", "key_blob")
+
+    def __init__(self, data):
+        if not isinstance(data, (bytes, bytearray, memoryview)):
+            raise InvalidCatalog("archive index must be bytes")
+        data = bytes(data)
+        if len(data) < _ARCHIVE_HEADER_SIZE + _ARCHIVE_DIGEST:
+            raise InvalidCatalog("archive index is truncated")
+        digest = data[:_ARCHIVE_DIGEST]
+        body = memoryview(data)[_ARCHIVE_DIGEST:]
+        expected = hashlib.blake2b(
+            bytes(body), digest_size=_ARCHIVE_DIGEST).digest()
+        if not hmac.compare_digest(digest, expected):
+            raise InvalidCatalog("archive index integrity check failed")
+        if bytes(body[0:8]) != ARCHIVE_MAGIC:
+            raise InvalidCatalog("invalid archive index magic")
+        if body[8] != _ARCHIVE_VERSION:
+            raise InvalidCatalog("unsupported archive index version")
+        order_code = body[9]
+        if order_code not in (0, 1):
+            raise InvalidCatalog("invalid archive byte order code")
+        (count, n_pages, meta_index, base_page, total_pages,
+         key_blob_start, key_blob_len, total_value_bytes, image_size) = \
+            struct.unpack_from("<9I", body, 12)
+        if count > MAX_CATALOG_ENTRIES:
+            raise InvalidCatalog("archive entry count exceeds 180032")
+        if image_size > MAX_CATALOG_SIZE:
+            raise InvalidCatalog("archive image exceeds 24 MiB")
+        if meta_index != 0xFFFFFFFF and meta_index >= count:
+            raise InvalidCatalog("archive metadata index out of range")
+        if base_page > total_pages or n_pages > total_pages - base_page:
+            raise InvalidCatalog("archive page table range is invalid")
+        # The sealed value pool is the contiguous suffix of the image, so the
+        # credential blob must cover exactly [base_page, total_pages).  An
+        # empty catalog has no value pool (base_page == total_pages).
+        if base_page + n_pages != total_pages:
+            raise InvalidCatalog(
+                "archive page table does not cover the whole value pool")
+        if base_page > 0xFFFF or n_pages > 0xFFFF:
+            raise InvalidCatalog("archive page count is out of range")
+        credential_end = (
+            _ARCHIVE_HEADER_SIZE + n_pages * _ARCHIVE_CREDENTIAL)
+        entry_end = credential_end + count * _ARCHIVE_ENTRY_RECORD
+        if key_blob_start != entry_end:
+            raise InvalidCatalog("archive section layout is invalid")
+        if key_blob_start + key_blob_len != len(body):
+            raise InvalidCatalog("archive key blob length mismatch")
+        self.order = "<" if order_code == 0 else ">"
+        self.count = count
+        self.n_pages = n_pages
+        self.meta_index = meta_index
+        self.base_page = base_page
+        self.total_pages = total_pages
+        self.image_size = image_size
+        self.master_key = hashlib.blake2b(
+            b"archive-page-key" + struct.pack("<I", count)
+            + struct.pack("<I", base_page) + struct.pack("<I", total_pages)
+            + struct.pack("<I", image_size),
+            digest_size=_ARCHIVE_DIGEST).digest()
+        # Page credentials are one fixed-width blob indexed by local page id;
+        # the covered pages are the contiguous suffix of the image.
+        self.credential_blob = bytes(
+            body[_ARCHIVE_HEADER_SIZE:credential_end])
+
+        def page_length(local):
+            global_page = base_page + local
+            return min(_ARCHIVE_PAGE,
+                       image_size - global_page * _ARCHIVE_PAGE)
+
+        self._page_length = page_length
+
+        self.key_lengths = array("I")
+        self.value_lengths = array("I")
+        self.value_pages = array("H")
+        self.value_skips = array("H")
+        self.key_starts = array("I")
+        key_cursor = 0
+        value_byte_sum = 0
+        previous_page_local = -1
+        for row in range(count):
+            klen, vlen, page_local, skip = struct.unpack_from(
+                "<IIHH", body,
+                credential_end + row * _ARCHIVE_ENTRY_RECORD)
+            if klen > _ARCHIVE_MAX_KEY:
+                raise InvalidCatalog("archive key exceeds 255 bytes")
+            if vlen > _DELTA_MAX_ENTRY:
+                raise InvalidCatalog("archive translation exceeds 1 MiB")
+            if page_local >= n_pages:
+                raise InvalidCatalog("archive entry references an unknown page")
+            if skip >= _ARCHIVE_PAGE:
+                raise InvalidCatalog("archive translation page offset is invalid")
+            if page_local < previous_page_local:
+                raise InvalidCatalog("archive entries are not page ordered")
+            previous_page_local = page_local
+            # A spanning translation must stay within the sealed page range;
+            # the sealer already proved the descriptor geometry against the
+            # image, so non-spanning offsets need no re-derivation here.
+            if vlen + 1 > _ARCHIVE_PAGE and \
+                    page_local + (skip + vlen) // _ARCHIVE_PAGE >= n_pages:
+                raise InvalidCatalog("archive translation spans unknown pages")
+            if key_cursor + klen > key_blob_len:
+                raise InvalidCatalog("archive key blob is truncated")
+            self.key_starts.append(key_cursor)
+            self.key_lengths.append(klen)
+            self.value_lengths.append(vlen)
+            self.value_pages.append(page_local)
+            self.value_skips.append(skip)
+            key_cursor += klen
+            value_byte_sum += vlen + 1
+        if key_cursor != key_blob_len:
+            raise InvalidCatalog("archive key blob has trailing bytes")
+        if value_byte_sum != total_value_bytes:
+            raise InvalidCatalog("archive translation byte total mismatch")
+        self.key_blob = bytes(body[key_blob_start:
+                                   key_blob_start + key_blob_len])
+
+    def key(self, index):
+        start = self.key_starts[index]
+        return self.key_blob[start:start + self.key_lengths[index]]
+
+
+class _IndexKeyView:
+    """Sequence adapter so ``bisect`` can compare sealed keys without copies."""
+
+    __slots__ = ("index",)
+
+    def __init__(self, index):
+        self.index = index
+
+    def __getitem__(self, row):
+        return self.index.key(row)
+
+    def __len__(self):
+        return self.index.count
+
+
+class ArchiveRecovery:
+    """Recover translations from two degraded copies of one sealed image."""
+
+    def __init__(self, index, copies):
+        parsed = _ArchiveIndex(index)
+        self._index = parsed
+        try:
+            first, second = copies
+        except (TypeError, ValueError):
+            raise InvalidCatalog(
+                "ArchiveRecovery needs exactly two read-only copies")
+        for copy in (first, second):
+            if not hasattr(copy, "size") or not hasattr(copy, "read_at"):
+                raise InvalidCatalog(
+                    "copies must provide size and read_at(offset, n)")
+        try:
+            size_a = int(first.size)
+            size_b = int(second.size)
+        except (TypeError, ValueError) as exc:
+            raise InvalidCatalog("copy size is not an integer") from exc
+        if size_a != size_b or size_a < 0:
+            raise InvalidCatalog("the two copies must share one sealed size")
+        if size_a != parsed.image_size:
+            raise InvalidCatalog("copies do not match the sealed archive size")
+        self._copies = (first, second)
+        self._key_view = _IndexKeyView(parsed)
+        # Good pages, keyed by local page id; bounded by the sealed page count.
+        self._page_cache = {}
+
+    # -- copy transport -----------------------------------------------------
+    def _read_page_from(self, copy, offset, length):
+        """Read one full page, reassembling benign positive short reads.
+
+        A healthy copy may return fewer bytes than requested and simply
+        needs another call at the next offset.  A faulty page ends early
+        inside the 4 KiB region: once the readable prefix is exhausted the
+        copy returns an empty result (or raises OSError), which marks the
+        page missing.  No read ever crosses the aligned page boundary.
+        """
+        result = bytearray()
+        pos = offset
+        remaining = length
+        while remaining:
+            try:
+                chunk = copy.read_at(pos, remaining)
+            except OSError:
+                return None
+            if chunk is None:
+                return None
+            try:
+                chunk = bytes(chunk)
+            except (TypeError, ValueError):
+                return None
+            if not chunk:
+                return None
+            if len(chunk) > remaining:
+                chunk = chunk[:remaining]
+            if not chunk:  # a non-advancing copy can never finish the page
+                return None
+            result.extend(chunk)
+            pos += len(chunk)
+            remaining -= len(chunk)
+        return bytes(result)
+
+    def _fetch_page(self, local, good, missing):
+        if local in good:
+            return good[local]
+        if local in missing:
+            return None
+        index = self._index
+        global_page = index.base_page + local
+        offset = global_page * _ARCHIVE_PAGE
+        length = index._page_length(local)
+        credential = index.credential_blob[
+            local * _ARCHIVE_CREDENTIAL:
+            (local + 1) * _ARCHIVE_CREDENTIAL]
+        chosen = None
+        for copy in (self._copies[global_page & 1],
+                     self._copies[(global_page + 1) & 1]):
+            block = self._read_page_from(copy, offset, length)
+            # A bad page may short-read inside the page; treat any incomplete
+            # delivery as a missing page for this copy.
+            if block is not None and len(block) == length \
+                    and hashlib.blake2b(
+                        block, key=index.master_key,
+                        digest_size=_ARCHIVE_CREDENTIAL).digest() == credential:
+                chosen = block
+                break
+        if chosen is None:
+            missing.add(local)
+            return None
+        good[local] = chosen
+        self._page_cache[local] = chosen
+        return chosen
+
+    def _recover_value(self, row, good, missing):
+        """Reassemble one translation, or return None when a page is missing."""
+        index = self._index
+        length = index.value_lengths[row]
+        if length == 0:
+            return b""
+        start_local = index.value_pages[row]
+        start_offset = index.value_skips[row]
+        # The terminating NUL sits one byte past the translation; count pages
+        # by walking byte positions inside the value pool.
+        first_global = index.base_page + start_local
+        end_global = (first_global * _ARCHIVE_PAGE
+                      + start_offset + length) // _ARCHIVE_PAGE
+        end_local = end_global - index.base_page
+        if end_local >= index.n_pages:
+            return None
+        pieces = []
+        cursor = start_offset
+        remaining = length
+        for local in range(start_local, end_local + 1):
+            block = self._fetch_page(local, good, missing)
+            if block is None:
+                return None
+            if local == end_local:
+                pieces.append(block[cursor:cursor + remaining])
+            else:
+                pieces.append(block[cursor:])
+                consumed = len(block) - cursor
+                remaining -= consumed
+                cursor = 0
+        return b"".join(pieces)
+
+    # -- public API ---------------------------------------------------------
+    def inspect(self, context):
+        """Return ``{unqualified key: value|None|b""}`` for one context."""
+        if not isinstance(context, (bytes, bytearray)) or not context:
+            raise ValueError("context must be non-empty bytes")
+        context = bytes(context)
+        if b"\x00" in context or b"\x04" in context:
+            raise ValueError("context must be unqualified bytes")
+        index = self._index
+        low_marker = context + b"\x04"
+        low = bisect.bisect_left(self._key_view, low_marker)
+        # Any key with this context prefix sorts below context + EOT + 0xFF.
+        high_marker = context + b"\x04\xff"
+        high = bisect.bisect_left(self._key_view, high_marker, low)
+        span = high - low
+        if span > _MAX_CONTEXT_LINES:
+            raise ValueError("context exceeds 1024 entries")
+        total = sum(index.value_lengths[row] + 1 for row in range(low, high))
+        if total > _MAX_CONTEXT_VALUE_BYTES:
+            raise ValueError("context translations exceed 160 KiB")
+        good = dict(self._page_cache)
+        missing = set()
+        result = {}
+        prefix = len(low_marker)
+        for row in range(low, high):
+            key = index.key(row)
+            value = self._recover_value(row, good, missing)
+            result[key[prefix:]] = value
+        self._page_cache.update(good)
+        return result
+
+    def export(self, context, dest):
+        """Write a standalone context-only MO when every piece is recoverable.
+
+        Returns ``True`` (and writes the same byte order as the sealed image)
+        only when the context exists, every context translation is intact and
+        the original global metadata row is recoverable or was never present.
+        On any gap the target is left exactly as it was and ``False`` is
+        returned.
+        """
+        if not isinstance(context, (bytes, bytearray)) or not context:
+            raise ValueError("context must be non-empty bytes")
+        context = bytes(context)
+        if b"\x00" in context or b"\x04" in context:
+            raise ValueError("context must be unqualified bytes")
+        index = self._index
+        low_marker = context + b"\x04"
+        low = bisect.bisect_left(self._key_view, low_marker)
+        high_marker = context + b"\x04\xff"
+        high = bisect.bisect_left(self._key_view, high_marker, low)
+        if low == high:
+            return False
+        span = high - low
+        if span > _MAX_CONTEXT_LINES:
+            raise ValueError("context exceeds 1024 entries")
+        total = sum(index.value_lengths[row] + 1 for row in range(low, high))
+        if total > _MAX_CONTEXT_VALUE_BYTES:
+            raise ValueError("context translations exceed 160 KiB")
+        good = dict(self._page_cache)
+        missing = set()
+
+        rows = []
+        if index.meta_index != 0xFFFFFFFF:
+            if self._recover_value(index.meta_index, good, missing) is None:
+                self._page_cache.update(good)
+                return False
+            rows.append(index.meta_index)
+        for row in range(low, high):
+            if self._recover_value(row, good, missing) is None:
+                self._page_cache.update(good)
+                return False
+            rows.append(row)
+
+        # Everything needed is proven readable; build the canonical MO fully
+        # in memory so a later write failure can never touch an existing
+        # destination.
+        order = index.order
+        count = len(rows)
+        key_table_off = 28
+        value_table_off = 28 + 8 * count
+        key_pool_off = value_table_off + 8 * count
+        keys = [index.key(row) for row in rows]
+        values = [self._recover_value(row, good, missing) for row in rows]
+        key_pool_len = sum(len(key) + 1 for key in keys)
+        key_cursor = value_cursor = 0
+        tables = bytearray(16 * count)
+        for slot in range(count):
+            struct.pack_into(order + "2I", tables, 8 * slot,
+                             len(keys[slot]), key_pool_off + key_cursor)
+            struct.pack_into(
+                order + "2I", tables, 8 * count + 8 * slot,
+                len(values[slot]),
+                key_pool_off + key_pool_len + value_cursor)
+            key_cursor += len(keys[slot]) + 1
+            value_cursor += len(values[slot]) + 1
+        header = struct.pack(
+            order + "7I", 0x950412DE, 0, count,
+            key_table_off, value_table_off, 0, 0)
+        image = bytearray(header)
+        image.extend(tables)
+        for key in keys:
+            image.extend(key)
+            image.append(0)
+        for value in values:
+            image.extend(value)
+            image.append(0)
+        # Independently readable: the delivered MO must pass the full reader.
+        check = Catalog(io.BytesIO(bytes(image)))
+        check.validate()
+
+        if isinstance(dest, (str, os.PathLike)):
+            with open(os.fspath(dest), "wb") as handle:
+                handle.write(bytes(image))
+        else:
+            dest.write(bytes(image))
+        self._page_cache.update(good)
+        return True
