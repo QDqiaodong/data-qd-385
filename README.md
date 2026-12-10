@@ -51,3 +51,43 @@ reclaimed as soon as its last batch closes; once only the current version
 remains it is repacked so retention matches a standalone publish. Rejected
 candidates leave no files behind.
 
+## Delta catalogs
+
+`build_delta(base, target, dest)` produces a compact, random-readable delta
+between two complete revision-0 GNU MO files using the publisher's fixed
+layout: 28-byte header, then the original-string table, the translation table,
+the original pool and the translation pool, each pool packed tightly in
+table order with NUL-terminated items; hash count and hash offset are zero and
+there are no gaps or trailing bytes. Both byte orders, up to 24 MiB and
+180032 entries are accepted; input that violates this profile or
+`Catalog.validate()` raises `InvalidCatalog`. `base`/`target`/`dest` accept
+paths, bytes or caller-owned binary file objects (caller streams are never
+closed); the delta bytes are also returned. The delta is at most 32 MiB.
+
+```python
+from catalog import build_delta, DeltaCatalog, InvalidCatalog
+
+build_delta(base_mo, target_mo, delta_sink)   # path or binary writable
+patch = RemotePatch(delta_bytes)             # .size and read_at(offset, n)
+dc = DeltaCatalog(base_mo, patch)            # the same base the publisher used
+dc.lookup(b"Archive", b"menu")               # new revision semantics
+dc.lookup(b"removed")                        # None for deleted entries
+dc.lookup(b"emptied")                        # b"" for an empty translation
+dc.materialize(out)                          # byte-identical target MO
+```
+
+`DeltaCatalog.lookup` keeps the exact byte-string and context contract of
+`Catalog.lookup` and answers from the new revision. The delta is a small
+indexed plan (`target_count` fixed-width plan words plus fixed-size locator
+records and only the key/value bytes not inherited from `base`), so a lookup
+fetches only O(log entries) small random ranges from the patch and the base;
+`read_at` may short-read and the reader reassembles ranges. If a needed range
+cannot be delivered or the reached format is invalid, the lookup raises
+`InvalidCatalog`; no lookup state is cached, so other keys stay queryable and
+the failed key can be retried after the transport recovers. `materialize(dest)`
+streams a standalone MO that is byte-for-byte the publisher's `target` and
+passes `Catalog.validate()` and gettext. `DeltaCatalog` optionally owns and
+closes a base opened from a path via `close()` or the context manager
+protocol; file objects supplied by the caller remain theirs.
+
+

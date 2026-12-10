@@ -20,6 +20,7 @@ footprint converges to that of a single freshly published catalog.
 """
 
 import hashlib
+import io
 import mmap
 import os
 import struct
@@ -29,6 +30,7 @@ from _thread import allocate_lock
 
 MAX_CATALOG_SIZE = 24 * 1024 * 1024
 MAX_CATALOG_ENTRIES = 180032
+MAX_DELTA_SIZE = 32 * 1024 * 1024
 
 _BLOCK = 1024
 _DIGEST = 16
@@ -875,3 +877,573 @@ class _PrevHolder:
 
     def __init__(self, image):
         self.image = image
+
+
+# ---------------------------------------------------------------------------
+# Random-access catalog deltas
+#
+# The delta is a single byte stream addressed through ``patch.read_at``.
+# Its layout is:
+#
+#   64-byte header (little endian)
+#   plan table:   target_count * 3 bytes, one 24-bit word per target entry
+#   special table: special_count * 32 bytes, fixed-size locator records
+#   key payload:   key bytes of entries whose key is not inherited from base
+#   value payload: value bytes of every changed/new value
+#
+# A plan word whose top bit (0x800000) is clear is the base index of an
+# entry whose key *and* value are byte-identical to that base entry.  A plan
+# word with that bit set holds the index of a special record describing an
+# entry whose key or value (or both) live in the delta payloads.  Lookup
+# performs an ordinary binary search over the target key sequence, resolving
+# only the ~log2(count) plan records and key ranges it touches; materialize
+# walks the whole plan and rebuilds the publisher's canonical fixed-layout MO.
+# ---------------------------------------------------------------------------
+
+DELTA_MAGIC = b"DMODLT01"
+DELTA_FORMAT_VERSION = 1
+DELTA_HEADER_SIZE = 64
+DELTA_SPECIAL_RECORD_SIZE = 32
+DELTA_PLAN_RECORD_SIZE = 3          # 24-bit plan words: indices fit in 18 bits
+_DELTA_REF_BIT = 1 << 31            # in a special locator: payload offset vs base index
+_DELTA_PLAN_SPECIAL_BIT = 1 << 23   # in a 24-bit plan word: special vs plain base index
+_DELTA_INDEX_MASK = (1 << 31) - 1
+_DELTA_PLAN_INDEX_MASK = (1 << 23) - 1
+_DELTA_MAX_ENTRY = 1024 * 1024    # same per-entry bound as Catalog.entry
+
+
+def _normalize_source(source):
+    """Return ``(seekable_binary_source, closer)``.
+
+    Paths and raw bytes are wrapped/opened by us and the returned closer
+    releases them; caller-owned file-like objects are returned unchanged
+    with ``closer is None`` because streams belong to the caller.
+    """
+    if isinstance(source, Catalog):
+        return source, None
+    if isinstance(source, (str, os.PathLike)):
+        handle = open(os.fspath(source), "rb")
+        return handle, handle.close
+    if isinstance(source, (bytes, bytearray, memoryview)):
+        stream = io.BytesIO(bytes(source))
+        return stream, stream.close
+    return source, None
+
+
+def _write_dest(dest, data):
+    """Write ``data`` to a path or a caller-owned binary file object."""
+    if isinstance(dest, (str, os.PathLike)):
+        with open(os.fspath(dest), "wb") as handle:
+            handle.write(data)
+    else:
+        dest.write(data)
+
+
+def _check_delta_input(catalog):
+    """Enforce size/count limits and the publisher's fixed MO layout.
+
+    The accepted image is exactly::
+
+        28-byte header | key table (8*n) | value table (8*n)
+        | key pool (keys in table order, each NUL terminated, tight)
+        | value pool (values in table order, each NUL terminated, tight)
+
+    with hash count and hash offset both zero and no gap or trailing byte.
+    """
+    if catalog.size > MAX_CATALOG_SIZE:
+        raise InvalidCatalog("MO exceeds 24 MiB")
+    if catalog.count > MAX_CATALOG_ENTRIES:
+        raise InvalidCatalog("MO entry count exceeds 180032")
+    header = catalog.read(0, 28)
+    _magic, revision, count, keys_off, values_off, hash_count, hash_off = \
+        struct.unpack(catalog.order + "7I", header)
+    if revision != 0:
+        raise InvalidCatalog("only MO revision 0 is supported")
+    if hash_count != 0 or hash_off != 0:
+        raise InvalidCatalog("delta inputs must carry no hash table")
+    if keys_off != 28:
+        raise InvalidCatalog("delta inputs must use the fixed table layout")
+    if values_off != 28 + 8 * count:
+        raise InvalidCatalog("delta inputs must use the fixed table layout")
+
+    key_pool_start = 28 + 16 * count
+    if key_pool_start > catalog.size:
+        raise InvalidCatalog("MO pools exceed file size")
+    cursor = key_pool_start
+    for index in range(count):
+        length, offset = struct.unpack(
+            catalog.order + "2I", catalog.read(catalog.keys + 8 * index, 8))
+        if length > _DELTA_MAX_ENTRY:
+            raise InvalidCatalog("MO entry exceeds 1 MiB")
+        if offset != cursor:
+            raise InvalidCatalog("key pool is not tightly packed in table order")
+        if catalog.read(offset + length, 1) != b"\x00":
+            raise InvalidCatalog("MO key entry has no NUL terminator")
+        cursor += length + 1
+    value_pool_start = cursor
+    for index in range(count):
+        length, offset = struct.unpack(
+            catalog.order + "2I", catalog.read(catalog.values + 8 * index, 8))
+        if length > _DELTA_MAX_ENTRY:
+            raise InvalidCatalog("MO entry exceeds 1 MiB")
+        if offset != cursor:
+            raise InvalidCatalog("translation pool is not tightly packed "
+                                  "in table order")
+        if catalog.read(offset + length, 1) != b"\x00":
+            raise InvalidCatalog("MO translation entry has no NUL terminator")
+        cursor += length + 1
+    if cursor != catalog.size:
+        raise InvalidCatalog("MO has gaps or trailing bytes")
+
+
+def _encode_delta(base, target):
+    """Build the delta byte stream from two validated canonical catalogs."""
+    order_code = 0 if target.order == "<" else 1
+    base_count = base.count
+    target_count = target.count
+
+    plan = bytearray()
+    specials = bytearray()
+    key_payload = bytearray()
+    value_payload = bytearray()
+
+    def add_special(key_ref, key_len, val_ref, val_len, target_index):
+        record_index = len(specials) // DELTA_SPECIAL_RECORD_SIZE
+        specials.extend(struct.pack(
+            "<8I", key_ref, key_len, val_ref, val_len,
+            target_index, 0, 0, 0))
+        return record_index
+
+    base_index = 0
+    base_key = base.entry(base.keys, 0) if base_count else None
+    for target_index in range(target_count):
+        target_key = target.entry(target.keys, target_index)
+        while base_index < base_count and base_key < target_key:
+            base_index += 1
+            base_key = (base.entry(base.keys, base_index)
+                        if base_index < base_count else None)
+        if base_index < base_count and base_key == target_key:
+            # Same key in both revisions.  The key itself is always inherited.
+            target_value = target.entry(target.values, target_index)
+            base_value = base.entry(base.values, base_index)
+            if target_value == base_value:
+                plan.extend(base_index.to_bytes(DELTA_PLAN_RECORD_SIZE, "little"))
+            else:
+                value_offset = len(value_payload)
+                value_payload.extend(target_value)
+                sid = add_special(
+                    base_index, 0,
+                    _DELTA_REF_BIT | value_offset, len(target_value),
+                    target_index)
+                word = _DELTA_PLAN_SPECIAL_BIT | sid
+                plan.extend(word.to_bytes(DELTA_PLAN_RECORD_SIZE, "little"))
+            base_index += 1
+            if base_index < base_count:
+                base_key = base.entry(base.keys, base_index)
+        else:
+            # Brand-new key (and therefore a new translation) in target.
+            target_value = target.entry(target.values, target_index)
+            key_offset = len(key_payload)
+            key_payload.extend(target_key)
+            value_offset = len(value_payload)
+            value_payload.extend(target_value)
+            sid = add_special(
+                _DELTA_REF_BIT | key_offset, len(target_key),
+                _DELTA_REF_BIT | value_offset, len(target_value),
+                target_index)
+            word = _DELTA_PLAN_SPECIAL_BIT | sid
+            plan.extend(word.to_bytes(DELTA_PLAN_RECORD_SIZE, "little"))
+
+    plan_off = DELTA_HEADER_SIZE
+    plan_len = len(plan)
+    special_off = plan_off + plan_len
+    special_len = len(specials)
+    key_off = special_off + special_len
+    key_len = len(key_payload)
+    value_off = key_off + key_len
+    value_len = len(value_payload)
+    total_size = value_off + value_len
+
+    header = bytearray(DELTA_HEADER_SIZE)
+    header[0:8] = DELTA_MAGIC
+    header[8] = DELTA_FORMAT_VERSION
+    header[9] = order_code
+    struct.pack_into("<H", header, 10, DELTA_HEADER_SIZE)
+    struct.pack_into(
+        "<13I", header, 12,
+        base_count, target_count,
+        plan_off, plan_len,
+        special_off, special_len,
+        key_off, key_len,
+        value_off, value_len,
+        total_size, base.size, 0)
+
+    delta = bytes(header) + bytes(plan) + bytes(specials) + \
+        bytes(key_payload) + bytes(value_payload)
+    if len(delta) != total_size:
+        raise InvalidCatalog("internal delta layout error")
+    return delta
+
+
+def build_delta(base, target, dest):
+    """Write a random-access delta from canonical ``base`` to canonical
+    ``target`` into ``dest`` (a path or binary writable object).
+
+    Both inputs are complete revision-0 GNU MO files in either byte order,
+    at most 24 MiB / 180032 entries, using the fixed tight layout described
+    in the module docstring.  Anything failing that profile or
+    ``Catalog.validate()`` raises ``InvalidCatalog``.  Caller-owned streams
+    are never closed.
+    """
+    base_source, base_close = _normalize_source(base)
+    target_source, target_close = _normalize_source(target)
+    try:
+        if isinstance(base, Catalog):
+            base_catalog = base
+        else:
+            base_catalog = Catalog(base_source)
+        if isinstance(target, Catalog):
+            target_catalog = target
+        else:
+            target_catalog = Catalog(target_source)
+        _check_delta_input(base_catalog)
+        _check_delta_input(target_catalog)
+        base_catalog.validate()
+        target_catalog.validate()
+        delta = _encode_delta(base_catalog, target_catalog)
+        if len(delta) > MAX_DELTA_SIZE:
+            raise InvalidCatalog("delta exceeds 32 MiB")
+        _write_dest(dest, delta)
+        return delta
+    finally:
+        if base_close is not None:
+            base_close()
+        if target_close is not None:
+            target_close()
+
+
+class DeltaCatalog:
+    """Random-access view of a catalog revision described by a delta patch.
+
+    ``base`` is the complete old MO the publisher used (path, bytes or
+    seekable binary object); ``patch`` exposes ``size`` and
+    ``read_at(offset, n)`` over the delta bytes and may return short reads.
+    Lookups have the same byte/context contract as :class:`Catalog` and
+    always answer with the new revision: deleted keys yield ``None`` and
+    empty translations yield ``b""``.
+
+    Only the ranges a lookup actually needs are fetched; a transport or
+    format failure for those ranges raises ``InvalidCatalog`` and leaves the
+    object usable for other keys and for retries after recovery.
+    """
+
+    __slots__ = (
+        "_patch", "_size", "_header", "_order", "_base_count", "_count",
+        "_plan_off", "_plan_len", "_special_off", "_special_count",
+        "_key_off", "_key_len", "_value_off", "_value_len",
+        "_base", "_base_source", "_base_close",
+    )
+
+    def __init__(self, base, patch):
+        if not hasattr(patch, "read_at") or not hasattr(patch, "size"):
+            raise InvalidCatalog("patch must provide size and read_at(offset, n)")
+        self._patch = patch
+        try:
+            self._size = int(patch.size)
+        except (TypeError, ValueError) as exc:
+            raise InvalidCatalog("patch size is not an integer") from exc
+        if self._size > MAX_DELTA_SIZE:
+            raise InvalidCatalog("delta exceeds 32 MiB")
+        if self._size < DELTA_HEADER_SIZE:
+            raise InvalidCatalog("delta is shorter than its header")
+
+        # The header read is the only eager patch access; everything else is
+        # fetched lazily per lookup/materialize.
+        self._header = self._read_patch(0, DELTA_HEADER_SIZE)
+        self._parse_header()
+
+        if isinstance(base, Catalog):
+            self._base = base
+            self._base_source = None
+            self._base_close = None
+        else:
+            source, closer = _normalize_source(base)
+            try:
+                base_catalog = Catalog(source)
+            except BaseException:
+                if closer is not None:
+                    closer()
+                raise
+            self._base_source = source
+            self._base_close = closer
+            self._base = base_catalog
+
+    # -- patch transport ----------------------------------------------------
+    def _read_patch(self, offset, length):
+        """Read exactly ``length`` patch bytes, reassembling short reads.
+
+        Any inability to deliver the full range (empty result, persistent
+        short read, out-of-bounds request or transport exception) is reported
+        as :class:`InvalidCatalog`.
+        """
+        if length < 0 or offset < 0 or offset + length > self._size:
+            raise InvalidCatalog("delta range outside patch size")
+        result = bytearray()
+        pos = offset
+        remaining = length
+        while remaining:
+            try:
+                chunk = self._patch.read_at(pos, remaining)
+            except InvalidCatalog:
+                raise
+            except Exception as exc:  # remote transport failures are uniform
+                raise InvalidCatalog("delta transport read failed") from exc
+            if chunk is None:
+                raise InvalidCatalog("delta transport returned no bytes")
+            try:
+                chunk = bytes(chunk)
+            except (TypeError, ValueError) as exc:
+                raise InvalidCatalog("delta read_at returned non-bytes") from exc
+            if not chunk:
+                break
+            if len(chunk) > remaining:
+                chunk = chunk[:remaining]
+            result.extend(chunk)
+            pos += len(chunk)
+            remaining -= len(chunk)
+        if remaining:
+            raise InvalidCatalog("delta transport truncated")
+        return bytes(result)
+
+    def _parse_header(self):
+        header = self._header
+        if header[:8] != DELTA_MAGIC:
+            raise InvalidCatalog("invalid delta magic")
+        version = header[8]
+        order_code = header[9]
+        header_size = struct.unpack_from("<H", header, 10)[0]
+        fields = struct.unpack_from("<13I", header, 12)
+        (base_count, target_count, plan_off, plan_len, special_off,
+         special_len, key_off, key_len, value_off, value_len,
+         delta_size, _base_size, _flags) = fields
+        if version != DELTA_FORMAT_VERSION or header_size != DELTA_HEADER_SIZE:
+            raise InvalidCatalog("unsupported delta format version")
+        if order_code not in (0, 1):
+            raise InvalidCatalog("invalid delta byte order code")
+        if base_count > MAX_CATALOG_ENTRIES or target_count > MAX_CATALOG_ENTRIES:
+            raise InvalidCatalog("delta entry count exceeds 180032")
+        if delta_size != self._size:
+            raise InvalidCatalog("delta header size does not match patch size")
+        if plan_len != target_count * DELTA_PLAN_RECORD_SIZE:
+            raise InvalidCatalog("invalid delta plan length")
+        if special_len % DELTA_SPECIAL_RECORD_SIZE:
+            raise InvalidCatalog("invalid delta special table length")
+        special_count = special_len // DELTA_SPECIAL_RECORD_SIZE
+        if special_count > target_count:
+            raise InvalidCatalog("invalid delta special table count")
+        sections = ((plan_off, plan_len), (special_off, special_len),
+                    (key_off, key_len), (value_off, value_len))
+        previous_end = DELTA_HEADER_SIZE
+        for off, length in sections:
+            if off < previous_end or off + length > delta_size:
+                raise InvalidCatalog("delta section out of bounds")
+            previous_end = off + length
+        self._order = "<" if order_code == 0 else ">"
+        self._base_count = base_count
+        self._count = target_count
+        self._plan_off = plan_off
+        self._plan_len = plan_len
+        self._special_off = special_off
+        self._special_count = special_count
+        self._key_off = key_off
+        self._key_len = key_len
+        self._value_off = value_off
+        self._value_len = value_len
+
+    # -- locator resolution -------------------------------------------------
+    def _plan_word(self, index):
+        if index < 0 or index >= self._count:
+            raise InvalidCatalog("delta plan index out of range")
+        raw = self._read_patch(
+            self._plan_off + DELTA_PLAN_RECORD_SIZE * index,
+            DELTA_PLAN_RECORD_SIZE)
+        return int.from_bytes(raw, "little")
+
+    def _special_record(self, sid):
+        if sid < 0 or sid >= self._special_count:
+            raise InvalidCatalog("delta special record index out of range")
+        raw = self._read_patch(
+            self._special_off + DELTA_SPECIAL_RECORD_SIZE * sid,
+            DELTA_SPECIAL_RECORD_SIZE)
+        values = struct.unpack("<8I", raw)
+        key_ref, key_len, val_ref, val_len, target_index, _r1, _r2, _r3 = values
+        if key_len > _DELTA_MAX_ENTRY or val_len > _DELTA_MAX_ENTRY:
+            raise InvalidCatalog("delta entry exceeds 1 MiB")
+        if target_index >= self._count:
+            raise InvalidCatalog("delta special record target index invalid")
+        return key_ref, key_len, val_ref, val_len
+
+    def _resolve_ref(self, ref, length, pool_off, pool_len, base_table):
+        """Fetch the bytes named by a special-record locator."""
+        if ref & _DELTA_REF_BIT:
+            offset = ref & _DELTA_INDEX_MASK
+            if length > _DELTA_MAX_ENTRY:
+                raise InvalidCatalog("delta entry exceeds 1 MiB")
+            if offset + length > pool_len:
+                raise InvalidCatalog("delta payload range is invalid")
+            return self._read_patch(pool_off + offset, length)
+        base_index = ref
+        if base_index >= self._base.count:
+            raise InvalidCatalog("delta references unknown base entry")
+        return self._base.entry(base_table, base_index)
+
+    def _target_key(self, index):
+        word = self._plan_word(index)
+        if not (word & _DELTA_PLAN_SPECIAL_BIT):
+            if word >= self._base.count:
+                raise InvalidCatalog("delta plan references unknown base key")
+            return self._base.entry(self._base.keys, word)
+        sid = word & _DELTA_PLAN_INDEX_MASK
+        key_ref, key_len, _val_ref, _val_len = self._special_record(sid)
+        return self._resolve_ref(
+            key_ref, key_len, self._key_off, self._key_len, self._base.keys)
+
+    def _target_value(self, index):
+        word = self._plan_word(index)
+        if not (word & _DELTA_PLAN_SPECIAL_BIT):
+            if word >= self._base.count:
+                raise InvalidCatalog("delta plan references unknown base value")
+            return self._base.entry(self._base.values, word)
+        sid = word & _DELTA_PLAN_INDEX_MASK
+        _key_ref, _key_len, val_ref, val_len = self._special_record(sid)
+        return self._resolve_ref(
+            val_ref, val_len, self._value_off, self._value_len,
+            self._base.values)
+
+    # -- public API ---------------------------------------------------------
+    def lookup(self, key, context=None):
+        """Return the new-revision translation bytes, ``b""`` or ``None``.
+
+        The byte/context validation and binary-search contract match
+        :meth:`Catalog.lookup` exactly.  A missing or unreadable delta range
+        raises :class:`InvalidCatalog`; no lookup state is cached, so the
+        same instance can query unrelated keys and retry the failed key
+        once transport recovers.
+        """
+        parts = (key,) if context is None else (context, key)
+        if any(not isinstance(part, bytes) or b"\x00" in part or b"\x04" in part
+               for part in parts):
+            raise ValueError("singular key and context must be unqualified bytes")
+        wanted = b"\x04".join(parts)
+        low, high = 0, self._count
+        while low < high:
+            middle = (low + high) // 2
+            actual = self._target_key(middle)
+            if actual == wanted:
+                return self._target_value(middle)
+            if actual < wanted:
+                low = middle + 1
+            else:
+                high = middle
+        return None
+
+    def materialize(self, dest):
+        """Write the complete target MO, byte-identical to the publisher's
+        target file, to ``dest`` (a path or binary writable object).
+
+        The result is a standalone revision-0 GNU MO readable by
+        :class:`Catalog` and gettext.  Only the lengths/offsets are computed
+        first; entry bytes are then streamed in canonical pool order so the
+        full catalog never has to reside on the heap.
+        """
+        count = self._count
+        order = self._order
+        key_table_off = 28
+        value_table_off = 28 + 8 * count
+        key_pool_off = value_table_off + 8 * count
+
+        key_lengths = [0] * count
+        value_lengths = [0] * count
+        key_cursor = 0
+        value_cursor = 0
+        key_offsets = [0] * count
+        value_offsets = [0] * count
+        for index in range(count):
+            word = self._plan_word(index)
+            if word & _DELTA_PLAN_SPECIAL_BIT:
+                key_ref, key_len, val_ref, val_len = self._special_record(
+                    word & _DELTA_PLAN_INDEX_MASK)
+                if key_ref & _DELTA_REF_BIT:
+                    klen = key_len
+                else:
+                    klen, _koff = struct.unpack(
+                        self._base.order + "2I",
+                        self._base.read(self._base.keys + 8 * key_ref, 8))
+                if val_ref & _DELTA_REF_BIT:
+                    vlen = val_len
+                else:
+                    vlen, _voff = struct.unpack(
+                        self._base.order + "2I",
+                        self._base.read(self._base.values + 8 * val_ref, 8))
+            else:
+                base_index = word
+                klen, _koff = struct.unpack(
+                    self._base.order + "2I",
+                    self._base.read(self._base.keys + 8 * base_index, 8))
+                vlen, _voff = struct.unpack(
+                    self._base.order + "2I",
+                    self._base.read(self._base.values + 8 * base_index, 8))
+            if klen > _DELTA_MAX_ENTRY or vlen > _DELTA_MAX_ENTRY:
+                raise InvalidCatalog("MO entry exceeds 1 MiB")
+            key_lengths[index] = klen
+            value_lengths[index] = vlen
+            key_offsets[index] = key_cursor
+            value_offsets[index] = value_cursor
+            key_cursor += klen + 1
+            value_cursor += vlen + 1
+
+        key_pool_len = key_cursor
+        tables = bytearray(16 * count)
+        for index in range(count):
+            struct.pack_into(
+                order + "2I", tables, 8 * index,
+                key_lengths[index], key_pool_off + key_offsets[index])
+            struct.pack_into(
+                order + "2I", tables, 8 * count + 8 * index,
+                value_lengths[index],
+                key_pool_off + key_pool_len + value_offsets[index])
+        header = struct.pack(
+            order + "7I", 0x950412DE, 0, count,
+            key_table_off, value_table_off, 0, 0)
+
+        if isinstance(dest, (str, os.PathLike)):
+            handle = open(os.fspath(dest), "wb")
+        else:
+            handle = dest
+        opened = isinstance(dest, (str, os.PathLike))
+        try:
+            handle.write(header)
+            handle.write(bytes(tables))
+            for index in range(count):
+                handle.write(self._target_key(index))
+                handle.write(b"\x00")
+            for index in range(count):
+                handle.write(self._target_value(index))
+                handle.write(b"\x00")
+        finally:
+            if opened:
+                handle.close()
+
+    def close(self):
+        """Release a base stream opened from a path/bytes by this object."""
+        if self._base_close is not None:
+            self._base_close()
+            self._base_close = None
+            self._base_source = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
+        return False
