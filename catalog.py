@@ -26,6 +26,16 @@ under one authenticating digest.  Recovery trusts a page only when a copy
 returns the exact sealed bytes, heals silent per-page divergence across the
 two copies, reports jointly missing pages as unrecoverable values and can
 re-export a single complete context as an independent MO.
+
+Fixed-length field media (``edit_field_catalog`` /
+``open_field_catalog`` / ``recover_field_catalog``) add grouped in-place
+translation edits to a medium that only exposes ``size``/``read_at`` (plus
+``write_at``/``sync`` for maintenance).  An exact packer places the whole
+group's new NUL-terminated segments in the bytes unused by the header,
+tables, original strings and unchanged translations; a checksummed
+write-ahead journal in the dedicated workdir makes a mid-edit power loss
+bootable read-only as one consistent whole group, and recovery replays the
+journal forward until the plain medium matches that view.
 """
 
 import bisect
@@ -2038,3 +2048,719 @@ class ArchiveRecovery:
             dest.write(bytes(image))
         self._page_cache.update(good)
         return True
+
+
+# ---------------------------------------------------------------------------
+# Fixed-length field media: grouped translation edits and crash-safe boot
+#
+# A field medium is one fixed-size medium exposing ``size`` and
+# ``read_at(offset, n)``; maintenance additionally uses ``write_at`` and
+# ``sync``.  Its image is a revision-0 GNU MO that passes Catalog.validate()
+# but whose translation pool may contain gaps and overlapping spans.
+#
+# A group edit changes at most eight existing singular entries addressed by
+# ``(key, context)`` (``context=None`` is the unqualified key).  Placement
+# uses exactly the bytes the 28-byte header, every table, every original
+# string (key pool, terminators included) and every *unchanged* translation
+# occupy; the old spans of the entries being changed are available again.
+# Each new translation plus its terminator must be one contiguous segment
+# inside one free interval and the new segments must be pairwise disjoint.
+#
+# Crash protocol (write-ahead intent kept in the workdir):
+#
+#   1. All parameter checks, existence checks and placement are finished
+#      before a single medium byte or workdir journal byte is committed.
+#   2. One checksummed journal holding every complete new translation and
+#      its planned descriptor is written and fsynced in the workdir.
+#   3. New segments are written to the medium and synced; only then are the
+#      changed value descriptors switched (8 bytes each) and synced again.
+#   4. The journal is removed only after read-back verification.
+#
+# A process death therefore leaves either an untouched consistent medium
+# (death before the journal is durable; a partial journal fails its
+# checksum) or a complete journal describing the whole intended new group.
+# ``open_field_catalog`` is strictly read-only: it binary-searches the
+# untouched key table and overlays the journal's complete new bytes on the
+# changed rows while serving every other row straight from the medium.  One
+# opened object pins one group version, so answers never depend on lookup
+# order.  ``recover_field_catalog`` replays the journal forward until the
+# plain medium carries exactly that group, verifies and removes the
+# journal; it is repeatable and the medium accepts further group edits.
+# ---------------------------------------------------------------------------
+
+FIELD_JOURNAL_NAME = "field-journal.bin"
+FIELD_MAX_CHANGES = 8
+FIELD_MAX_TRANSLATION = 1024 * 1024
+
+_FIELD_JOURNAL_MAGIC = b"FLDFLDJ1"
+_FIELD_JOURNAL_VERSION = 1
+_FIELD_JOURNAL_DIGEST = 32
+# <8s magic | B version | B order code | H reserved | I reserved
+# | Q medium size | I count | I records | I keys offset | I values offset
+# | Q reserved
+_FIELD_JOURNAL_HEADER = struct.Struct("<8sBBHIQIIIIQ")
+
+
+class _FieldJournalError(ValueError):
+    pass
+
+
+class _MediumReadSource:
+    """Seekable file-like adapter over a medium that only has ``read_at``.
+
+    ``Catalog`` drives sources through ``seek``/``read``; this adapter
+    reassembles any benign short reads the medium returns.  It never calls
+    ``write_at`` or ``sync``.
+    """
+
+    __slots__ = ("_medium", "_size", "_pos")
+
+    def __init__(self, medium):
+        self._medium = medium
+        try:
+            self._size = int(medium.size)
+        except (TypeError, ValueError) as exc:
+            raise InvalidCatalog("field medium size is not an integer") from exc
+        if self._size < 0:
+            raise InvalidCatalog("field medium size is negative")
+        self._pos = 0
+
+    @property
+    def size(self):
+        return self._size
+
+    def seek(self, offset, whence=os.SEEK_SET):
+        if whence == os.SEEK_SET:
+            self._pos = offset
+        elif whence == os.SEEK_CUR:
+            self._pos += offset
+        else:
+            self._pos = self._size + offset
+        return self._pos
+
+    def tell(self):
+        return self._pos
+
+    def read(self, length=-1):
+        if length is None or length < 0:
+            length = self._size - self._pos
+        if length <= 0 or self._pos >= self._size:
+            return b""
+        length = min(length, self._size - self._pos)
+        out = bytearray()
+        pos = self._pos
+        remaining = length
+        while remaining > 0:
+            chunk = self._medium.read_at(pos, remaining)
+            if chunk is None:
+                chunk = b""
+            else:
+                chunk = bytes(chunk)
+            if not chunk:
+                break
+            if len(chunk) > remaining:
+                chunk = chunk[:remaining]
+            out.extend(chunk)
+            pos += len(chunk)
+            remaining -= len(chunk)
+        self._pos = pos
+        return bytes(out)
+
+
+def _read_at_exact(medium, offset, length):
+    """Read exactly ``length`` bytes via ``read_at``, reassembling shorts."""
+    out = bytearray()
+    pos = offset
+    remaining = length
+    while remaining > 0:
+        chunk = medium.read_at(pos, remaining)
+        if chunk is None:
+            chunk = b""
+        else:
+            chunk = bytes(chunk)
+        if not chunk:
+            break
+        if len(chunk) > remaining:
+            chunk = chunk[:remaining]
+        out.extend(chunk)
+        pos += len(chunk)
+        remaining -= len(chunk)
+    if remaining:
+        raise InvalidCatalog("short read from field medium")
+    return bytes(out)
+
+
+def _fsync_directory(path):
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
+def _write_durable_file(path, data):
+    """Create/replace ``path`` with all bytes, flush and fsync it."""
+    directory = os.path.dirname(os.path.abspath(path))
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        view = memoryview(data)
+        while view:
+            written = os.write(fd, view)
+            if written <= 0:
+                raise OSError("short journal write")
+            view = view[written:]
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    _fsync_directory(directory)
+
+
+def _remove_durable_file(path):
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
+        pass
+    _fsync_directory(os.path.dirname(os.path.abspath(path)))
+
+
+def _normalize_changes(changes):
+    """Validate the public ``changes`` mapping and return ordered targets.
+
+    Returns a list of ``(qualified_key_bytes, new_translation_bytes)`` in
+    mapping iteration order.  Every problem here is a plain ``ValueError``
+    and happens before any medium or workdir mutation.
+    """
+    if not isinstance(changes, dict):
+        raise ValueError("changes must be a dict keyed by (key, context)")
+    if len(changes) > FIELD_MAX_CHANGES:
+        raise ValueError("a field catalog group may contain at most 8 changes")
+    normalized = []
+    for coordinate, value in changes.items():
+        if not isinstance(coordinate, tuple) or len(coordinate) != 2:
+            raise ValueError("each change key must be a (key, context) tuple")
+        key, context = coordinate
+        if not isinstance(key, bytes) or b"\x00" in key or b"\x04" in key:
+            raise ValueError(
+                "change key must be bytes without NUL or EOT (0x04)")
+        if context is not None and (
+                not isinstance(context, bytes)
+                or b"\x00" in context or b"\x04" in context):
+            raise ValueError(
+                "context must be None or bytes without NUL or EOT (0x04)")
+        if isinstance(value, (bytes, bytearray, memoryview)):
+            new_value = bytes(value)
+        else:
+            raise ValueError("new translation must be bytes")
+        if len(new_value) > FIELD_MAX_TRANSLATION:
+            raise ValueError(
+                "new translation exceeds the 1 MiB per-entry limit")
+        wanted = key if context is None else context + b"\x04" + key
+        normalized.append((wanted, new_value))
+    return normalized
+
+
+def _encode_field_journal(*, order_code, medium_size, count, keys_off,
+                          values_off, records):
+    """Serialize the durable group journal (32-byte BLAKE2b prefix)."""
+    body = bytearray(_FIELD_JOURNAL_HEADER.pack(
+        _FIELD_JOURNAL_MAGIC, _FIELD_JOURNAL_VERSION, order_code,
+        0, 0, medium_size, count, len(records), keys_off, values_off, 0))
+    for rec in records:  # callers pass rows in ascending order
+        body.extend(struct.pack("<II", rec["row"], len(rec["key"])))
+        body.extend(rec["key"])
+        body.extend(struct.pack("<IIII", rec["old_len"], rec["old_off"],
+                                rec["new_len"], rec["new_off"]))
+        body.extend(struct.pack("<I", len(rec["new_value"])))
+        body.extend(rec["new_value"])
+    digest = hashlib.blake2b(
+        bytes(body), digest_size=_FIELD_JOURNAL_DIGEST).digest()
+    return digest + bytes(body)
+
+
+def _decode_field_journal(data, expected_medium_size):
+    """Parse and authenticate a journal; raise ``_FieldJournalError``."""
+    if not isinstance(data, (bytes, bytearray, memoryview)):
+        raise _FieldJournalError("journal must be bytes")
+    data = bytes(data)
+    header_size = _FIELD_JOURNAL_HEADER.size
+    if len(data) < _FIELD_JOURNAL_DIGEST + header_size:
+        raise _FieldJournalError("journal is truncated")
+    digest = data[:_FIELD_JOURNAL_DIGEST]
+    body = data[_FIELD_JOURNAL_DIGEST:]
+    expected_digest = hashlib.blake2b(
+        body, digest_size=_FIELD_JOURNAL_DIGEST).digest()
+    if not hmac.compare_digest(digest, expected_digest):
+        raise _FieldJournalError("journal integrity check failed")
+    try:
+        (magic, version, order_code, _reserved_h, _reserved_i,
+         medium_size, count, record_count, keys_off, values_off,
+         _reserved_q) = _FIELD_JOURNAL_HEADER.unpack_from(body, 0)
+    except struct.error as exc:
+        raise _FieldJournalError("invalid journal header") from exc
+    if magic != _FIELD_JOURNAL_MAGIC or version != _FIELD_JOURNAL_VERSION:
+        raise _FieldJournalError("unknown journal format")
+    if order_code not in (0, 1):
+        raise _FieldJournalError("invalid journal byte order")
+    if medium_size != expected_medium_size:
+        raise _FieldJournalError("journal belongs to another medium")
+    if count > MAX_CATALOG_ENTRIES or record_count > FIELD_MAX_CHANGES:
+        raise _FieldJournalError("journal counts out of range")
+    if keys_off <= 0 or values_off < keys_off:
+        raise _FieldJournalError("journal table offsets invalid")
+
+    pos = header_size
+    records = []
+    body_len = len(body)
+    for _ in range(record_count):
+        if pos + 8 > body_len:
+            raise _FieldJournalError("journal record header truncated")
+        row, key_len = struct.unpack_from("<II", body, pos)
+        pos += 8
+        if key_len > MAX_CATALOG_SIZE or pos + key_len > body_len:
+            raise _FieldJournalError("journal key length invalid")
+        key = bytes(body[pos:pos + key_len])
+        pos += key_len
+        if pos + 16 > body_len:
+            raise _FieldJournalError("journal descriptor record truncated")
+        old_len, old_off, new_len, new_off = struct.unpack_from(
+            "<IIII", body, pos)
+        pos += 16
+        if pos + 4 > body_len:
+            raise _FieldJournalError("journal value length truncated")
+        (value_len,) = struct.unpack_from("<I", body, pos)
+        pos += 4
+        if value_len != new_len or value_len > FIELD_MAX_TRANSLATION:
+            raise _FieldJournalError("journal translation length invalid")
+        if pos + value_len > body_len:
+            raise _FieldJournalError("journal translation truncated")
+        new_value = bytes(body[pos:pos + value_len])
+        pos += value_len
+        if row >= count:
+            raise _FieldJournalError("journal row out of range")
+        records.append({
+            "row": row,
+            "key": key,
+            "old_len": old_len,
+            "old_off": old_off,
+            "new_len": new_len,
+            "new_off": new_off,
+            "new_value": new_value,
+        })
+    if pos != body_len:
+        raise _FieldJournalError("journal has trailing bytes")
+    return {
+        "order": "<" if order_code == 0 else ">",
+        "order_code": order_code,
+        "medium_size": medium_size,
+        "count": count,
+        "keys_off": keys_off,
+        "values_off": values_off,
+        "records": records,
+    }
+
+
+def _read_journal_if_valid(medium, workdir):
+    """Return the parsed pending journal, or None when absent/unusable."""
+    path = os.path.join(os.fspath(workdir), FIELD_JOURNAL_NAME)
+    try:
+        with open(path, "rb") as handle:
+            raw = handle.read()
+    except FileNotFoundError:
+        return None
+    try:
+        return _decode_field_journal(raw, int(medium.size))
+    except (_FieldJournalError, struct.error, ValueError, IndexError):
+        return None
+
+
+def _find_entry_row(catalog, wanted):
+    """Binary-search the ordered key table; return the row or -1."""
+    low, high = 0, catalog.count
+    while low < high:
+        middle = (low + high) // 2
+        actual = catalog.entry(catalog.keys, middle)
+        if actual == wanted:
+            return middle
+        if actual < wanted:
+            low = middle + 1
+        else:
+            high = middle
+    return -1
+
+
+def _build_plan(catalog, normalized):
+    """Resolve every target to its row and current descriptor."""
+    count = catalog.count
+    value_table = (catalog.read(catalog.values, 8 * count)
+                   if count else b"")
+    records = []
+    changed_rows = set()
+    for wanted, new_value in normalized:
+        row = _find_entry_row(catalog, wanted)
+        if row < 0:
+            raise ValueError(
+                "field catalog change target does not exist: %r" % wanted)
+        old_len, old_off = struct.unpack_from(
+            catalog.order + "2I", value_table, 8 * row)
+        records.append({
+            "row": row,
+            "key": wanted,
+            "old_len": old_len,
+            "old_off": old_off,
+            "new_len": len(new_value),
+            "new_off": 0,
+            "new_value": new_value,
+        })
+        changed_rows.add(row)
+    return records, changed_rows
+
+
+def _free_intervals(catalog, changed_rows):
+    """Return the free byte intervals per the field-edit availability rule.
+
+    Occupied bytes are the header, all MO tables, every original key string
+    (terminator included) and every translation whose row is not in the
+    change group.  The old spans of changed rows are deliberately left out.
+    """
+    order = catalog.order
+    count = catalog.count
+    occupied = [(start, end) for start, end in catalog.tables]
+    if count:
+        key_table = catalog.read(catalog.keys, 8 * count)
+        value_table = catalog.read(catalog.values, 8 * count)
+    else:
+        key_table = value_table = b""
+    for index in range(count):
+        key_len, key_off = struct.unpack_from(
+            order + "2I", key_table, 8 * index)
+        occupied.append((key_off, key_off + key_len + 1))
+        if index not in changed_rows:
+            val_len, val_off = struct.unpack_from(
+                order + "2I", value_table, 8 * index)
+            occupied.append((val_off, val_off + val_len + 1))
+
+    occupied.sort()
+    merged = []
+    for start, end in occupied:
+        if start < 0 or end > catalog.size:
+            raise InvalidCatalog("MO descriptor range lies outside the medium")
+        if merged and start <= merged[-1][1]:
+            if end > merged[-1][1]:
+                merged[-1] = (merged[-1][0], end)
+        else:
+            merged.append((start, end))
+
+    gaps = []
+    cursor = 0
+    for start, end in merged:
+        if start > cursor:
+            gaps.append((cursor, start - cursor))
+        if end > cursor:
+            cursor = end
+    if cursor < catalog.size:
+        gaps.append((cursor, catalog.size - cursor))
+    return gaps
+
+
+def _pack_segments(sizes, gaps):
+    """Exact bin packing of indivisible segments into contiguous gaps.
+
+    Each segment must stay inside one gap; multiple segments may share a
+    gap and are compacted from its start.  Returns offsets aligned with
+    ``sizes``, or ``None`` when the whole group cannot be placed.  With at
+    most eight items the depth-first search is exact and cheap.
+    """
+    count = len(sizes)
+    if count == 0:
+        return []
+    minimum = min(sizes)
+    bins = [(start, length) for start, length in gaps if length >= minimum]
+    if sum(sizes) > sum(length for _start, length in bins):
+        return None
+
+    order = sorted(range(count), key=lambda index: (-sizes[index], index))
+    used = [0] * len(bins)
+    assignment = [-1] * count
+
+    def search(depth):
+        if depth == count:
+            return True
+        item = order[depth]
+        size = sizes[item]
+        remaining = sum(sizes[order[k]] for k in range(depth, count))
+        free_capacity = sum(cap - used[b] for b, (_s, cap) in enumerate(bins))
+        if remaining > free_capacity:
+            return False
+        tried_states = set()
+        for bin_index, (_start, capacity) in enumerate(bins):
+            # Bins with identical capacity and occupancy are interchangeable.
+            state = (capacity, used[bin_index])
+            if state in tried_states:
+                continue
+            tried_states.add(state)
+            if used[bin_index] + size > capacity:
+                continue
+            used[bin_index] += size
+            assignment[item] = bin_index
+            if search(depth + 1):
+                return True
+            used[bin_index] -= size
+            assignment[item] = -1
+        return False
+
+    if not search(0):
+        return None
+
+    # Compact each assigned gap from its start, placing larger segments first
+    # (the DFS item order is descending size) so anchor placements such as an
+    # in-place same-length replacement keep their original offset.
+    offsets = [0] * count
+    cursors = [start for start, _capacity in bins]
+    for item in order:
+        bin_index = assignment[item]
+        offsets[item] = cursors[bin_index]
+        cursors[bin_index] += sizes[item]
+    return offsets
+
+
+class FieldCatalog:
+    """Consistent read-only view of a field medium plus its pending journal.
+
+    Lookup has the same byte and exact-context contract as
+    :class:`Catalog.lookup`.  Changed rows are answered from the journal's
+    complete new bytes; every other row is resolved through the medium's
+    intact key table and current value descriptors.  The version is fixed
+    when the object is opened, so repeated or reordered lookups always see
+    one consistent whole group.
+    """
+
+    __slots__ = ("_catalog", "_overlay")
+
+    def __init__(self, catalog, overlay):
+        self._catalog = catalog
+        self._overlay = overlay
+
+    def lookup(self, key, context=None):
+        """Return raw translation bytes, ``b""`` for empty, ``None`` absent."""
+        parts = (key,) if context is None else (context, key)
+        if any(not isinstance(part, bytes)
+               or b"\x00" in part or b"\x04" in part for part in parts):
+            raise ValueError(
+                "singular key and context must be unqualified bytes")
+        wanted = b"\x04".join(parts)
+        catalog = self._catalog
+        low, high = 0, catalog.count
+        while low < high:
+            middle = (low + high) // 2
+            actual = catalog.entry(catalog.keys, middle)
+            if actual == wanted:
+                override = self._overlay.get(middle)
+                if override is not None:
+                    return override
+                return catalog.entry(catalog.values, middle)
+            if actual < wanted:
+                low = middle + 1
+            else:
+                high = middle
+        return None
+
+    def close(self):
+        """The medium belongs to the caller; nothing owned is released."""
+        return None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        self.close()
+        return False
+
+
+def open_field_catalog(medium, workdir):
+    """Open a read-only consistent view of a field medium.
+
+    Never writes the medium or ``workdir``.  When a complete durable journal
+    from an interrupted group edit is present and matches the medium
+    geometry, the returned catalog serves that journal's whole new group;
+    otherwise it serves the medium exactly as a plain :class:`Catalog`
+    would.  A partial or corrupt journal is ignored and the untouched
+    medium is served.
+    """
+    workdir = os.fspath(workdir)
+    source = _MediumReadSource(medium)
+    catalog = Catalog(source)
+
+    overlay = {}
+    journal_path = os.path.join(workdir, FIELD_JOURNAL_NAME)
+    try:
+        with open(journal_path, "rb") as handle:
+            raw_journal = handle.read()
+    except FileNotFoundError:
+        raw_journal = None
+
+    if raw_journal is not None:
+        try:
+            journal = _decode_field_journal(raw_journal, source.size)
+            geometry_matches = (
+                journal["order"] == catalog.order
+                and journal["count"] == catalog.count
+                and journal["keys_off"] == catalog.keys
+                and journal["values_off"] == catalog.values)
+        except (_FieldJournalError, struct.error, ValueError, IndexError):
+            journal = None
+            geometry_matches = False
+        if journal is not None and geometry_matches:
+            for record in journal["records"]:
+                overlay[record["row"]] = record["new_value"]
+
+    return FieldCatalog(catalog, overlay)
+
+
+def _apply_field_journal(medium, workdir, journal):
+    """Write a journal's whole group onto the medium and retire the journal.
+
+    Idempotent: every segment and descriptor is rewritten in full, so a
+    torn write left by power loss is repaired.  Payloads are synced before
+    descriptors switch and everything is verified before the journal file
+    is removed.
+    """
+    records = journal["records"]
+    order = journal["order"]
+    values_off = journal["values_off"]
+    workdir = os.fspath(workdir)
+    journal_path = os.path.join(workdir, FIELD_JOURNAL_NAME)
+
+    for record in records:
+        medium.write_at(record["new_off"],
+                        record["new_value"] + b"\x00")
+    medium.sync()
+
+    for record in records:
+        descriptor = struct.pack(
+            order + "2I", record["new_len"], record["new_off"])
+        medium.write_at(values_off + 8 * record["row"], descriptor)
+    medium.sync()
+
+    for record in records:
+        expected_descriptor = struct.pack(
+            order + "2I", record["new_len"], record["new_off"])
+        actual_descriptor = _read_at_exact(
+            medium, values_off + 8 * record["row"], 8)
+        if actual_descriptor != expected_descriptor:
+            raise InvalidCatalog("field change descriptor verification failed")
+        expected_segment = record["new_value"] + b"\x00"
+        actual_segment = _read_at_exact(
+            medium, record["new_off"], len(expected_segment))
+        if actual_segment != expected_segment:
+            raise InvalidCatalog("field change translation verification failed")
+
+    _remove_durable_file(journal_path)
+
+
+def edit_field_catalog(medium, workdir, changes):
+    """Apply one atomic-as-a-group edit to a fixed-length field medium.
+
+    ``changes`` is a dict of at most eight ``(key, context)`` coordinates
+    (``context=None`` for an unqualified key) to the complete new raw
+    translation bytes.  Existing singular entries are replaced in place
+    through new contiguous segments placed in available bytes; the medium
+    size and every unrelated byte stay unchanged.
+
+    Parameter/key/existence problems raise ``ValueError`` with the medium
+    untouched; when the whole group cannot be placed the call raises
+    ``BufferError`` and the medium is likewise preserved.  On success the
+    medium is a valid revision-0 MO that ordinary :class:`Catalog` readers
+    see with the complete new group.  If the process dies mid-edit,
+    :func:`open_field_catalog` still presents one consistent whole group and
+    :func:`recover_field_catalog` finishes the same transaction.
+    """
+    normalized = _normalize_changes(changes)
+    workdir = os.fspath(workdir)
+    os.makedirs(workdir, exist_ok=True)
+
+    # A previous maintenance process may have died with a durable journal;
+    # finish that intent first so planning starts from a consistent medium.
+    pending = _read_journal_if_valid(medium, workdir)
+    if pending is not None:
+        _apply_field_journal(medium, workdir, pending)
+
+    if not normalized:
+        return open_field_catalog(medium, workdir)
+
+    reader = Catalog(_MediumReadSource(medium))
+    reader.validate()
+    records, changed_rows = _build_plan(reader, normalized)
+
+    gaps = _free_intervals(reader, changed_rows)
+    segment_sizes = [len(record["new_value"]) + 1 for record in records]
+    offsets = _pack_segments(segment_sizes, gaps)
+    if offsets is None:
+        raise BufferError(
+            "the complete field change group does not fit in available bytes")
+    for record, offset in zip(records, offsets):
+        record["new_off"] = offset
+    records.sort(key=lambda record: record["row"])
+
+    journal = {
+        "order": reader.order,
+        "order_code": 0 if reader.order == "<" else 1,
+        "medium_size": reader.size,
+        "count": reader.count,
+        "keys_off": reader.keys,
+        "values_off": reader.values,
+        "records": records,
+    }
+    journal_bytes = _encode_field_journal(
+        order_code=journal["order_code"],
+        medium_size=journal["medium_size"],
+        count=journal["count"],
+        keys_off=journal["keys_off"],
+        values_off=journal["values_off"],
+        records=journal["records"])
+    _write_durable_file(
+        os.path.join(workdir, FIELD_JOURNAL_NAME), journal_bytes)
+
+    # The same replay path used by recovery commits the group and removes
+    # the journal only after durable, verified medium writes.
+    _apply_field_journal(medium, workdir, journal)
+    return open_field_catalog(medium, workdir)
+
+
+def recover_field_catalog(medium, workdir):
+    """Converge a field medium after an interrupted maintenance call.
+
+    If a durable journal exists, replay its complete group onto the medium
+    (repairing any partial writes), sync, verify and retire the journal.
+    The resulting plain medium reads exactly the group that a preceding
+    read-only :func:`open_field_catalog` presented.  With no journal the call
+    is a repeatable no-op beyond opening the current catalog.
+    """
+    workdir = os.fspath(workdir)
+    journal_path = os.path.join(workdir, FIELD_JOURNAL_NAME)
+    raw_journal = None
+    try:
+        with open(journal_path, "rb") as handle:
+            raw_journal = handle.read()
+    except FileNotFoundError:
+        pass
+
+    if raw_journal is not None:
+        try:
+            journal = _decode_field_journal(raw_journal, int(medium.size))
+        except (_FieldJournalError, struct.error, ValueError, IndexError):
+            # A journal that never authenticated can only predate any
+            # medium write in this protocol; discard it and serve medium.
+            journal = None
+            try:
+                _remove_durable_file(journal_path)
+            except OSError:
+                pass
+        if journal is not None:
+            _apply_field_journal(medium, workdir, journal)
+
+    return open_field_catalog(medium, workdir)

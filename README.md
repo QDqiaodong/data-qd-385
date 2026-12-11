@@ -136,5 +136,66 @@ archive had none), only when every context translation and the metadata are
 recoverable. Any gap, damaged metadata or unknown context returns `False` and
 leaves an existing destination path untouched.
 
+## Fixed-length field media: grouped edits and crash-safe boot
+
+`edit_field_catalog(medium, workdir, changes)` changes up to eight existing
+singular entries in one group on a fixed-length medium, and
+`open_field_catalog(medium, workdir)` gives the independent read-only boot
+view; `recover_field_catalog(medium, workdir)` converges a medium left by a
+dead maintenance process.
+
+```python
+from catalog import (
+    edit_field_catalog, open_field_catalog, recover_field_catalog, Catalog)
+
+# medium exposes size, read_at(offset, n); maintenance media also provide
+# write_at(offset, data) and sync().  workdir is the medium's dedicated,
+# initially empty maintenance directory.
+changes = {
+    (b"Archive", b"menu"): b"new menu translation",
+    (b"paused", None): b"",                       # context=None -> unqualified
+    (b"bulk000001", None): new_bytes,             # at most 8 items, <= 1 MiB each
+}
+edit_field_catalog(medium, workdir, changes)      # success -> plain Catalog sees all new words
+
+boot = open_field_catalog(read_only_medium, workdir)  # never writes medium or workdir
+boot.lookup(b"Archive", b"menu")                   # same bytes/context rules as Catalog
+recover_field_catalog(medium, workdir)            # replay an interrupted group; repeatable
+```
+
+The starting image is a revision-0 MO (either byte order, at most 24 MiB and
+180032 lines) that passes `Catalog.validate()`; its translation pool may have
+gaps or overlapping spans, and the three coordinates above must name existing
+entries. `changes` is a dict of at most eight `(key, context)` tuples to the
+complete new raw translation bytes. Parameter, key-shape or missing-target
+problems raise `ValueError` before any medium byte changes; when the whole
+group cannot be placed in the bytes left free by the header, tables, all
+original strings and the *unchanged* translations (string spans include
+their terminators; the changed entries' old spans are available again), the
+call raises `BufferError` and the medium is preserved. Each new translation
+plus its NUL occupies one contiguous segment inside a free interval and the
+segments are pairwise disjoint; placement is an exact small bin-packing
+search, so a group that fits is always placed. The medium length never
+changes and only the changed value descriptors and free bytes are written.
+
+Crash consistency is a write-ahead intent journal in `workdir`
+(`field-journal.bin`, checksummed, fsynced before the first medium write)
+holding every complete new translation and its planned descriptor. New
+segments are written and synced before the changed 8-byte descriptors switch
+and are synced again; the journal is removed only after read-back
+verification. A process death leaves either an untouched consistent medium
+or a complete journal for the whole intended group. `open_field_catalog`
+binary-searches the intact key table and overlays the journal's new bytes on
+the changed rows while serving all other rows from the medium, so one opened
+object always answers with one consistent whole group (old or new)
+independent of lookup order, and performs no writes. `recover_field_catalog`
+idempotently rewrites the journal's segments and descriptors (repairing
+torn writes), verifies, syncs and removes the journal; the plain medium then
+reads exactly the group the boot view returned, recovery can be repeated and
+the medium accepts further group edits. A successful `edit_field_catalog`
+retires the journal, so a later `open_field_catalog` reads the committed
+medium directly and returned edits stay visible across reopen.
+
+
 
 
