@@ -47,6 +47,19 @@ non-UTF-8 selected form defers to the other side.  ``export_device``
 delivers a standalone GNU MO for a legacy terminal that knows a single
 plural rule, but only when the rule classifies every legal count
 losslessly for the requested originals.
+
+``AbiCatalog`` handles GNU MO minor revision 1, where ``msgfmt`` keeps
+``<inttypes.h>`` format directives as system dependent segments instead of
+pre-expanding them.  A profile supplies the replacement text for each
+segment a target ABI needs; ``lookup`` expands originals and translations
+with that ABI's profile, so one row can be a different key or value per
+ABI.  Rows whose originals or translations mention a segment the ABI does
+not provide drop out of that ABI's view, and the ordinary (plain revision 0)
+tables still answer whenever no usable system row does.  ``release`` writes
+plain revision-0 MO files that downstream tools cannot tell apart from an
+ordinary catalog, grouping ABIs so that every requested key keeps its
+``lookup`` answer (including explicit empty translations and absent keys)
+in the fewest files.
 """
 
 import bisect
@@ -60,6 +73,7 @@ import struct
 import tempfile
 from array import array
 from collections import OrderedDict
+from collections.abc import Mapping
 from _thread import allocate_lock
 
 MAX_CATALOG_SIZE = 24 * 1024 * 1024
@@ -3411,3 +3425,690 @@ class PluralCatalog:
         Catalog(io.BytesIO(image)).validate()
         _replace_file(dest, image)
         return True
+
+
+# ---------------------------------------------------------------------------
+# ABI catalogs: GNU MO minor revision 1 (system dependent strings)
+# ---------------------------------------------------------------------------
+
+_MAX_ABI_NAME = 32            # characters of an ABI name
+_MAX_SEGMENT_NAME = 31        # bytes of a sysdep segment name
+_MAX_REPLACEMENT = 32         # bytes of a replacement
+_MAX_ABI_PROFILES = 8
+_MAX_PROFILE_REPLACEMENTS = 64
+_MAX_SYSDEP_STRINGS = 256
+_MAX_SYSDEP_SEGMENTS = 64
+_MAX_SYSDEP_REFS = 16
+_MAX_REQUEST_PART = 255
+_MAX_RELEASE_ABIS = 8
+_MAX_RELEASE_FILES = 8
+_MAX_RELEASE_KEYS = 16
+_SYSDEP_END = 0xFFFFFFFF
+_POOL_BLOCK = 4 * 1024
+_POOL_CACHE_BLOCKS = 128
+_MISS = object()
+_AMBIGUOUS = object()
+
+
+class _AmbiguousKey(InvalidCatalog):
+    """Two usable system rows expand to one key with different values."""
+
+
+def _check_abi_name(name):
+    if not isinstance(name, str):
+        raise ValueError("ABI name must be text")
+    if not 1 <= len(name) <= _MAX_ABI_NAME:
+        raise ValueError("ABI name must be 1..32 characters")
+    if "\x00" in name or "\x04" in name:
+        raise ValueError("ABI name must not contain NUL or EOT")
+    return name
+
+
+def _check_ascii_token(value, name, limit):
+    if not isinstance(value, bytes):
+        raise ValueError("%s must be bytes" % name)
+    if not 1 <= len(value) <= limit:
+        raise ValueError("%s must be 1..%d bytes" % (name, limit))
+    if b"\x00" in value or b"\x04" in value:
+        raise ValueError("%s must not contain NUL or EOT" % name)
+    if any(byte >= 0x80 for byte in value):
+        raise ValueError("%s must be ASCII" % name)
+    return value
+
+
+def _check_abi_profiles(profiles):
+    if not isinstance(profiles, Mapping):
+        raise ValueError("profiles must be a mapping")
+    if not 1 <= len(profiles) <= _MAX_ABI_PROFILES:
+        raise ValueError("profiles must hold 1..8 ABIs")
+    checked = {}
+    for name, replacements in profiles.items():
+        _check_abi_name(name)
+        if not isinstance(replacements, Mapping):
+            raise ValueError("each profile must be a mapping")
+        if len(replacements) > _MAX_PROFILE_REPLACEMENTS:
+            raise ValueError("profile holds more than 64 replacements")
+        table = {}
+        for segment, value in replacements.items():
+            _check_ascii_token(segment, "segment name", _MAX_SEGMENT_NAME)
+            _check_ascii_token(value, "segment replacement", _MAX_REPLACEMENT)
+            table[segment] = value
+        checked[name] = table
+    return checked
+
+
+def _check_request_part(value, name):
+    if not isinstance(value, bytes):
+        raise ValueError("%s must be bytes" % name)
+    if len(value) > _MAX_REQUEST_PART:
+        raise ValueError("%s exceeds 255 bytes" % name)
+    if b"\x00" in value or b"\x04" in value:
+        raise ValueError("%s must not contain NUL or EOT" % name)
+    return value
+
+
+class _SysdepSegment:
+    __slots__ = ("name", "offset", "length")
+
+    def __init__(self, name, offset, length):
+        self.name = name
+        self.offset = offset
+        self.length = length
+
+
+class _SysdepString:
+    """One sysdep row side: static pieces plus segment references."""
+
+    __slots__ = ("base", "pieces", "refs")
+
+    def __init__(self, base, pieces, refs):
+        self.base = base              # offset of the static bytes on the stream
+        self.pieces = pieces          # list[int]: static piece sizes
+        self.refs = refs              # list[int] | None for one plain piece
+
+
+class AbiCatalog:
+    """Look up singular revisions of a GNU MO per target ABI.
+
+    ``source`` is a caller-owned seekable binary stream.  ``read(n)`` is only
+    called with positive ``n`` and may return fewer bytes than requested;
+    ``seek`` and ``tell`` are used, the stream is never closed.  Both byte
+    orders of revision 0 and revision 0.1 (minor revision 1, system
+    dependent strings) are accepted.  ``profiles`` maps 1..8 ABI names to
+    dictionaries replacing the system dependent segment names that GNU
+    tools leave for the runtime ABI to fill in.
+    """
+
+    def __init__(self, source, profiles):
+        self._source = source
+        self._profiles = _check_abi_profiles(profiles)
+        self._pos = None
+        try:
+            self._size = source.seek(0, os.SEEK_END)
+        except (OSError, AttributeError) as exc:
+            raise InvalidCatalog("MO stream cannot seek") from exc
+        if not isinstance(self._size, int) or self._size < 0:
+            raise InvalidCatalog("MO stream reports a bad size")
+        if self._size > MAX_CATALOG_SIZE:
+            raise InvalidCatalog("MO exceeds 24 MiB")
+        if self._size < 28:
+            raise InvalidCatalog("MO is shorter than its header")
+        header = self._read(0, 28)
+        magic = header[:4]
+        if magic == b"\xde\x12\x04\x95":
+            self.order = "<"
+        elif magic == b"\x95\x04\x12\xde":
+            self.order = ">"
+        else:
+            raise InvalidCatalog("unknown MO magic")
+        (_, revision, self.count, self._keys, self._values,
+         self._hash_count, self._hash_offset) = struct.unpack(
+            self.order + "7I", header)
+        self._major = revision >> 16
+        self._minor = revision & 0xFFFF
+        if self._major not in (0, 1) or self._minor not in (0, 1) \
+                or (self._major == 1 and self._minor == 0):
+            raise InvalidCatalog("only MO revision 0 or 0.1 is supported")
+        if self.count > MAX_CATALOG_ENTRIES:
+            raise InvalidCatalog("MO entry count exceeds 180032")
+        self._tables = []
+        self._check_tables(48 if self._minor >= 1 else 28)
+        self._segments = []
+        self._sysdep_pairs = []
+        self._sysdep_lookup = {}
+        if self._minor >= 1:
+            self._read_sysdep_layout()
+        self._meta = _MISS
+        self._meta_row = None
+        self._plain_cache = {}
+        self._system_cache = {}
+        self._expand_cache = {}
+        self._piece_cache = {}
+        self._pool_cache = {}
+        self._pool_order = []
+
+    # -- low level ----------------------------------------------------------
+
+    def _read_cached(self, offset, length):
+        """Block cached read; shared spans are fetched at most once."""
+        if length == 0:
+            return b""
+        if offset + length > self._size:
+            raise InvalidCatalog("MO range exceeds file size")
+        if length <= 256:
+            return self._read(offset, length)
+        first = offset // _POOL_BLOCK
+        last = (offset + length - 1) // _POOL_BLOCK
+        blocks = []
+        for number in range(first, last + 1):
+            block = self._pool_cache.get(number)
+            if block is None:
+                start = number * _POOL_BLOCK
+                size = min(_POOL_BLOCK, self._size - start)
+                block = self._read(start, size)
+                self._pool_cache[number] = block
+                self._pool_order.append(number)
+                if len(self._pool_order) > _POOL_CACHE_BLOCKS:
+                    old = self._pool_order.pop(0)
+                    self._pool_cache.pop(old, None)
+            blocks.append(block)
+        joined = b"".join(blocks)
+        start = offset - first * _POOL_BLOCK
+        return joined[start:start + length]
+
+    def _read(self, offset, length):
+        if offset < 0 or length < 0:
+            raise InvalidCatalog("negative MO range")
+        if offset + length > self._size:
+            raise InvalidCatalog("MO range exceeds file size")
+        if self._pos != offset:
+            try:
+                self._source.seek(offset)
+            except (OSError, AttributeError) as exc:
+                raise InvalidCatalog("MO stream cannot seek") from exc
+            self._pos = offset
+        out = bytearray()
+        while len(out) < length:
+            chunk = self._source.read(length - len(out))
+            if not chunk:
+                raise InvalidCatalog("short MO read")
+            if len(chunk) > length - len(out):
+                chunk = chunk[:length - len(out)]
+            out.extend(chunk)
+        self._pos = offset + length
+        return bytes(out)
+
+    def _check_tables(self, header_end):
+        tables = [(0, header_end)]
+        for offset, length in (
+                (self._keys, 8 * self.count),
+                (self._values, 8 * self.count),
+                (self._hash_offset, 4 * self._hash_count)):
+            if length:
+                if offset + length > self._size:
+                    raise InvalidCatalog("MO range exceeds file size")
+                tables.append((offset, offset + length))
+        self._add_tables(tables)
+
+    def _add_tables(self, tables):
+        tables = sorted(tables)
+        for (_, end), (start, _) in zip(tables, tables[1:]):
+            if end > start:
+                raise InvalidCatalog("overlapping MO tables")
+        self._tables = tables
+
+    def _read_descriptor(self, table, index):
+        if not 0 <= index < self.count:
+            raise InvalidCatalog("string index out of range")
+        length, offset = struct.unpack(
+            self.order + "2I", self._read(table + 8 * index, 8))
+        return length, offset
+
+    def _check_string_span(self, offset, length):
+        if length > 1024 * 1024:
+            raise InvalidCatalog("MO entry exceeds 1 MiB")
+        end = offset + length + 1
+        if offset < 0 or end > self._size:
+            raise InvalidCatalog("MO entry exceeds file size")
+        for start, table_end in self._tables:
+            if offset < table_end and start < end:
+                raise InvalidCatalog("MO entry overlaps a table")
+
+    def _plain_entry(self, table, index):
+        length, offset = self._read_descriptor(table, index)
+        self._check_string_span(offset, length)
+        data = self._read_cached(offset, length + 1)
+        if data[-1] != 0:
+            raise InvalidCatalog("MO entry has no terminator")
+        return data[:-1]
+
+    # -- system dependent tables -------------------------------------------
+
+    def _read_sysdep_layout(self):
+        extra = self._read(28, 20)
+        (self._n_segments, self._segments_offset,
+         self._n_sysdep_strings, self._orig_sysdep_offset,
+         self._trans_sysdep_offset) = struct.unpack(self.order + "5I", extra)
+        if self._n_segments > _MAX_SYSDEP_SEGMENTS:
+            raise InvalidCatalog("too many sysdep segments")
+        if self._n_sysdep_strings > _MAX_SYSDEP_STRINGS:
+            raise InvalidCatalog("too many sysdep strings")
+        tables = list(self._tables)
+        for offset, length in (
+                (self._segments_offset, 8 * self._n_segments),
+                (self._orig_sysdep_offset, 4 * self._n_sysdep_strings),
+                (self._trans_sysdep_offset, 4 * self._n_sysdep_strings)):
+            if length:
+                if offset + length > self._size:
+                    raise InvalidCatalog("MO range exceeds file size")
+                tables.append((offset, offset + length))
+        self._add_tables(tables)
+        for index in range(self._n_segments):
+            length, offset = struct.unpack(
+                self.order + "2I",
+                self._read(self._segments_offset + 8 * index, 8))
+            if length < 1 or length > 1024 * 1024:
+                raise InvalidCatalog("sysdep segment name is out of range")
+            end = offset + length
+            if end > self._size:
+                raise InvalidCatalog("MO range exceeds file size")
+            for start, table_end in self._tables:
+                if offset < table_end and start < end:
+                    raise InvalidCatalog("sysdep segment overlaps a table")
+            data = self._read(offset, length)
+            if data[-1] != 0:
+                raise InvalidCatalog("sysdep segment has no terminator")
+            name = data[:-1]
+            if b"\x00" in name:
+                raise InvalidCatalog("sysdep segment name has embedded NUL")
+            # Any name a profile cannot spell simply never matches, so the
+            # row stays unusable for every ABI instead of killing the file.
+            self._segments.append(_SysdepSegment(name, offset, length))
+        orig_table = self._read(
+            self._orig_sysdep_offset, 4 * self._n_sysdep_strings) \
+            if self._n_sysdep_strings else b""
+        trans_table = self._read(
+            self._trans_sysdep_offset, 4 * self._n_sysdep_strings) \
+            if self._n_sysdep_strings else b""
+        orig_offsets = struct.unpack(
+            self.order + "%dI" % self._n_sysdep_strings, orig_table) \
+            if self._n_sysdep_strings else ()
+        trans_offsets = struct.unpack(
+            self.order + "%dI" % self._n_sysdep_strings, trans_table) \
+            if self._n_sysdep_strings else ()
+        for index in range(self._n_sysdep_strings):
+            orig = self._read_sysdep_string(orig_offsets[index])
+            trans = self._read_sysdep_string(trans_offsets[index])
+            self._sysdep_pairs.append((orig, trans))
+
+    def _read_sysdep_string(self, offset):
+        """Parse one ``struct sysdep_string`` into static sizes and refs."""
+        head = self._read(offset, 4)
+        (string_offset,) = struct.unpack(self.order + "I", head)
+        pieces = []
+        refs = []
+        pos = offset + 4
+        static_pos = string_offset
+        for _ in range(_MAX_SYSDEP_REFS + 1):
+            pair = self._read(pos, 8)
+            segsize, sysdepref = struct.unpack(self.order + "2I", pair)
+            pos += 8
+            if segsize > 1024 * 1024:
+                raise InvalidCatalog("MO entry exceeds 1 MiB")
+            if static_pos + segsize > self._size:
+                raise InvalidCatalog("MO range exceeds file size")
+            if segsize:
+                for start, table_end in self._tables:
+                    if static_pos < table_end and start < static_pos + segsize:
+                        raise InvalidCatalog(
+                            "sysdep string overlaps a table")
+            pieces.append(segsize)
+            static_pos += segsize
+            if sysdepref == _SYSDEP_END:
+                if not segsize or self._read(static_pos - 1, 1) != b"\x00":
+                    raise InvalidCatalog(
+                        "last sysdep static segment has no terminator")
+                pieces[-1] -= 1
+                if sum(pieces) > 1024 * 1024:
+                    raise InvalidCatalog("MO entry exceeds 1 MiB")
+                return _SysdepString(string_offset, pieces, refs)
+            if sysdepref >= self._n_segments:
+                raise InvalidCatalog("sysdep reference out of range")
+            refs.append(sysdepref)
+        raise InvalidCatalog("too many sysdep references")
+
+    # -- metadata -----------------------------------------------------------
+
+    def _load_metadata(self):
+        if self._meta is not _MISS:
+            return
+        self._meta = None
+        if not self.count:
+            return
+        first = self._plain_entry(self._keys, 0)
+        if first != b"":
+            return
+        self._meta = self._plain_entry(self._values, 0)
+        self._meta_row = 0
+
+    # -- expansion ----------------------------------------------------------
+
+    def _expanded(self, string, abi):
+        """Resolve a sysdep string for ``abi`` or return ``None``."""
+        key = (id(string), abi)
+        cached = self._expand_cache.get(key, _MISS)
+        if cached is not _MISS:
+            return cached
+        result = self._expand_uncached(string, abi)
+        self._expand_cache[key] = result
+        return result
+
+    def _string_pieces(self, string):
+        """Static pieces of ``string``, fetched once per row side."""
+        cached = self._piece_cache.get(id(string))
+        if cached is not None:
+            return cached
+        pieces = []
+        base = string.base
+        for size in string.pieces:
+            pieces.append(self._read_cached(base, size) if size else b"")
+            base += size
+        pieces = tuple(pieces)
+        self._piece_cache[id(string)] = pieces
+        return pieces
+
+    def _expand_uncached(self, string, abi):
+        table = self._profiles[abi]
+        pieces = self._string_pieces(string)
+        if not string.refs:
+            result = pieces[0]
+        else:
+            parts = []
+            for index, ref in enumerate(string.refs):
+                parts.append(pieces[index])
+                value = table.get(self._segments[ref].name)
+                if value is None:
+                    return None
+                parts.append(value)
+            parts.append(pieces[-1])
+            result = b"".join(parts)
+        if len(result) > 1024 * 1024:
+            raise InvalidCatalog("MO entry exceeds 1 MiB")
+        return result
+
+    # -- lookup -------------------------------------------------------------
+
+    def lookup(self, abi, key, context=None):
+        """Expanded translation for ``abi``; ``b""`` empty, ``None`` absent."""
+        if not isinstance(abi, str) or abi not in self._profiles:
+            raise ValueError("unknown ABI")
+        _check_request_part(key, "key")
+        if not key:
+            raise ValueError("empty key is reserved for metadata")
+        if context is not None:
+            _check_request_part(context, "context")
+            if not context:
+                raise ValueError("context must be non-empty")
+        wanted = key if context is None else context + b"\x04" + key
+        system = self._find_system(abi, wanted)
+        if system is not None:
+            return system
+        return self._find_plain(wanted)
+
+    def _find_plain(self, wanted):
+        hit = self._plain_cache.get(wanted, _MISS)
+        if hit is not _MISS:
+            return hit
+        low, high = 0, self.count
+        while low < high:
+            middle = (low + high) // 2
+            actual = self._plain_entry(self._keys, middle)
+            if actual == wanted:
+                value = self._plain_entry(self._values, middle)
+                self._plain_cache[wanted] = value
+                return value
+            if actual < wanted:
+                low = middle + 1
+            else:
+                high = middle
+        self._plain_cache[wanted] = None
+        return None
+
+    def _find_system(self, abi, wanted):
+        """Expanded sysdep value for ``abi``; ambiguous rows raise."""
+        cached = self._system_cache.get((abi, wanted), _MISS)
+        if cached is not _MISS:
+            if cached is _AMBIGUOUS:
+                raise _AmbiguousKey(
+                    "ambiguous sysdep translation for this ABI and key")
+            return cached
+        index = self._sysdep_lookup.get(abi)
+        if index is None:
+            index = self._build_sysdep_index(abi)
+        rows = index.get(wanted)
+        if not rows:
+            self._system_cache[(abi, wanted)] = None
+            return None
+        value = None
+        have = False
+        for _, trans in rows:
+            candidate = self._expanded(trans, abi)
+            if candidate is None:
+                continue
+            if not have:
+                value, have = candidate, True
+            elif candidate != value:
+                self._system_cache[(abi, wanted)] = _AMBIGUOUS
+                raise _AmbiguousKey(
+                    "ambiguous sysdep translation for this ABI and key")
+        if not have:
+            self._system_cache[(abi, wanted)] = None
+            return None
+        self._system_cache[(abi, wanted)] = value
+        return value
+
+    def _build_sysdep_index(self, abi):
+        """Map expanded original keys to the rows usable for ``abi``.
+
+        Only the original sides are expanded here.  A row whose translation
+        mentions a segment the ABI does not provide is unusable and dropped;
+        translation bytes are read only when a key actually matches.
+        """
+        table = self._profiles[abi]
+        index = {}
+        for pair in self._sysdep_pairs:
+            orig, trans = pair
+            expanded = self._expanded(orig, abi)
+            if expanded is None:
+                continue
+            if any(self._segments[ref].name not in table
+                   for ref in trans.refs):
+                continue
+            index.setdefault(expanded, []).append(pair)
+        self._sysdep_lookup[abi] = index
+        return index
+
+    def release(self, requests, max_files, dest):
+        """Deliver revision-0 MO files that a legacy ``Catalog`` can read."""
+        normalized = self._check_release_requests(requests)
+        if isinstance(max_files, bool) or not isinstance(max_files, int):
+            raise ValueError("max_files must be an integer")
+        if not 1 <= max_files <= _MAX_RELEASE_FILES:
+            raise ValueError("max_files must be in 1..8")
+        if not isinstance(dest, (str, os.PathLike)):
+            raise ValueError("dest must be a filesystem path")
+        dest = os.fspath(dest)
+        if os.path.exists(dest):
+            raise ValueError("dest already exists")
+        answers = self._resolve_requests(normalized)
+        if answers is None:
+            return None
+        abis = list(normalized)
+        groups = self._group_abis(abis, normalized, answers)
+        if groups is None or len(groups) > max_files:
+            return None
+        contents = [self._release_rows(group, normalized, answers)
+                    for group in groups]
+        try:
+            os.mkdir(dest)
+        except FileExistsError as exc:
+            raise ValueError("dest already exists") from exc
+        except OSError as exc:
+            raise ValueError("cannot create destination directory") from exc
+        names = {}
+        try:
+            for group, rows in zip(groups, contents):
+                base = "abi-%s.mo" % "-".join(
+                    _slug(abi) for abi in group)[:80]
+                name = base
+                suffix = 1
+                while name in names.values():
+                    suffix += 1
+                    name = "%s-%d.mo" % (base[:-3], suffix)
+                data = _build_mo_image(rows)
+                with open(os.path.join(dest, name), "wb") as handle:
+                    handle.write(data)
+                for abi in group:
+                    names[abi] = name
+        except BaseException:
+            for name in set(names.values()):
+                try:
+                    os.unlink(os.path.join(dest, name))
+                except OSError:
+                    pass
+            try:
+                os.rmdir(dest)
+            except OSError:
+                pass
+            raise
+        return {abi: names[abi] for abi in abis}
+
+    # -- release helpers ----------------------------------------------------
+
+    def _check_release_requests(self, requests):
+        if not isinstance(requests, Mapping):
+            raise ValueError("requests must be a mapping")
+        if not 1 <= len(requests) <= _MAX_RELEASE_ABIS:
+            raise ValueError("requests must hold 1..8 ABIs")
+        normalized = {}
+        for abi, pairs in requests.items():
+            if not isinstance(abi, str) or abi not in self._profiles:
+                raise ValueError("unknown ABI")
+            if isinstance(pairs, (str, bytes, bytearray, Mapping)):
+                raise ValueError("each ABI must provide 1..16 keys")
+            try:
+                listed = list(pairs)
+            except TypeError:
+                raise ValueError("each ABI must provide 1..16 keys")
+            if not 1 <= len(listed) <= _MAX_RELEASE_KEYS:
+                raise ValueError("each ABI must provide 1..16 keys")
+            seen = set()
+            keys = []
+            for item in listed:
+                if not isinstance(item, (list, tuple)) or len(item) != 2:
+                    raise ValueError("each request is a (key, context) pair")
+                key = item[0]
+                context = item[1]
+                _check_request_part(key, "key")
+                if not key:
+                    raise ValueError("empty key is reserved for metadata")
+                if context is not None:
+                    _check_request_part(context, "context")
+                    if not context:
+                        raise ValueError("context must be non-empty")
+                if (key, context) in seen:
+                    raise ValueError("duplicate requested key")
+                seen.add((key, context))
+                keys.append((key, context))
+            normalized[abi] = keys
+        return normalized
+
+    def _resolve_requests(self, normalized):
+        answers = {}
+        for abi, keys in normalized.items():
+            table = {}
+            for key, context in keys:
+                try:
+                    table[(key, context)] = self.lookup(abi, key, context)
+                except _AmbiguousKey:
+                    return None
+            answers[abi] = table
+        return answers
+
+    def _group_abis(self, abis, normalized, answers):
+        """Partition ABIs into the fewest files that preserve every answer."""
+        conflict = {}
+        for left_index, left in enumerate(abis):
+            for right in abis[left_index + 1:]:
+                conflict[(left, right)] = conflict[(right, left)] = \
+                    self._abi_conflict(left, right, normalized, answers)
+        n = len(abis)
+        for size in range(1, n + 1):
+            for assignment in _partitions(n, size):
+                groups = [[] for _ in range(size)]
+                for index, group_index in enumerate(assignment):
+                    groups[group_index].append(abis[index])
+                ok = True
+                for group in groups:
+                    for i, left in enumerate(group):
+                        for right in group[i + 1:]:
+                            if conflict[(left, right)]:
+                                ok = False
+                                break
+                        if not ok:
+                            break
+                    if not ok:
+                        break
+                if ok:
+                    return groups
+        return None
+
+    def _abi_conflict(self, left, right, normalized, answers):
+        shared = set(normalized[left]) & set(normalized[right])
+        for key in shared:
+            if answers[left][key] != answers[right][key]:
+                return True
+        return False
+
+    def _release_rows(self, group, normalized, answers):
+        wanted = {}
+        for abi in group:
+            for key, context in normalized[abi]:
+                wanted.setdefault((key, context), answers[abi][(key, context)])
+        self._load_metadata()
+        rows = []
+        if self._meta_row is not None:
+            rows.append((b"", self._meta))
+        for (key, context), value in wanted.items():
+            if value is None:
+                continue        # absence is preserved by omitting the row
+            encoded = key if context is None else context + b"\x04" + key
+            rows.append((encoded, value))
+        return rows
+
+
+def _slug(abi):
+    ascii_name = abi.encode("ascii", "replace").decode("ascii")
+    cleaned = "".join(ch if ch.isalnum() and ch.isascii() else "_"
+                      for ch in ascii_name)
+    return cleaned[:16].strip("_") or "abi"
+
+
+def _partitions(n, size):
+    """Yield restricted growth strings of length ``n`` using ``size`` blocks."""
+    if size > n:
+        return
+    labels = [0] * n
+
+    def walk(index, used):
+        if index == n:
+            if used == size:
+                yield list(labels)
+            return
+        if n - index < size - used:
+            return
+        for label in range(min(used + 1, size)):
+            labels[index] = label
+            yield from walk(index + 1, max(used, label + 1))
+
+    yield from walk(0, 0)

@@ -266,3 +266,75 @@ far within its 3-second budget in a standalone Python 3.11 process.
 
 
 
+
+
+## ABI catalogs: revision 0.1 system dependent strings
+
+When `msgfmt` writes a catalog without `--no-redundancy`, entries that carry
+`<inttypes.h>` format directives are stored as minor-revision-1 *system
+dependent strings*: the row holds the bytes around each directive plus a
+reference into a segment table, and the reader substitutes the replacement
+text its target ABI uses. Plain revision-0 readers reject that minor
+revision. `AbiCatalog` reads both revisions and answers per target ABI.
+
+```python
+from catalog import AbiCatalog, InvalidCatalog
+
+cat = AbiCatalog(source, {
+    "arm64":  {b"PRIu32": b"u",  b"PRIu64": b"lu"},
+    "x86_64": {b"PRIu32": b"lu", b"PRIu64": b"llu"},
+})
+cat.lookup("arm64", b"processed-u")       # bytes, b"" for empty, None absent
+cat.lookup("arm64", b"processed-lu")      # expands with arm64's replacements
+cat.lookup("x86_64", b"processed-lu")
+names = cat.release(
+    {"arm64": [(b"processed-u", None)], "x86_64": [(b"processed-lu", None)]},
+    2, "out")                              # {abi: basename} or None
+```
+
+`source` is a caller-owned seekable binary stream: `read(n)` is only called
+with positive `n`, may return fewer bytes than requested, and is never
+closed. Revisions 0 and 0.1 in either byte order are accepted up to 24 MiB
+and 180032 plain rows; a revision-0.1 file additionally holds at most 256
+system dependent rows, 64 segment names and 16 segment references per row
+side. Plain originals are strictly sorted as in `Catalog`. Malformed
+extended tables, sysdep descriptors, segment references or terminators raise
+`InvalidCatalog` while the object is built; ordinary rows are checked when a
+lookup reaches them.
+
+`profiles` maps 1..8 ABI names (1..32 characters, no NUL or EOT) to at most
+64 segment substitutions each: 1..31-byte ASCII segment names to 1..32-byte
+ASCII replacements, neither containing NUL or EOT. `lookup(abi, key,
+context=None)` takes byte keys and exact non-empty contexts of at most 255
+bytes with no NUL or EOT; the empty key is reserved for metadata. A usable
+system row whose expansion matches the requested bytes and context wins over
+a plain row with the same key. A row that mentions a segment its ABI's
+profile does not provide is unusable for that ABI, so the plain table answers
+instead. Several usable system rows that expand to the same key merge when
+their translations agree; if they disagree only that ABI and key raise
+`InvalidCatalog`, while other keys and ABIs stay queryable. An explicit empty
+translation is `b""`, an absent key `None`, and an unknown ABI or bad request
+`ValueError`.
+
+`release(requests, max_files, dest)` writes new revision-0 catalogs that
+unmodified `Catalog` and libc readers accept. `requests` maps 1..8 known ABIs
+to 1..16 distinct `(key, context)` pairs; `max_files` is 1..8; `dest` must not
+exist yet. ABIs are assigned to as few independent files as possible, each
+ABI to exactly one file, so that a `lookup` of every requested key on the
+released file returns the same result as on the `AbiCatalog` — including
+explicit empty translations and absent keys. ABIs may ask for different keys.
+A file holds only the requested keys that have a translation plus the original
+metadata row. ABIs that disagree on a shared key, or where one needs a key the
+other needs absent, cannot share a file. The return value maps every ABI to
+its file's base name. When a requested key is ambiguous for an ABI or the
+minimum file count exceeds `max_files`, `None` is returned and `dest` is not
+created; malformed arguments raise `ValueError`.
+
+Construction reads only the header, the extended tables and the segment
+names, plus the metadata row when `release` needs it. The first lookup for an
+ABI expands that ABI's system originals into an index, so later lookups do
+not scan the file; translation bytes are read only for matching rows and
+shared spans are fetched once even when several entries reuse them. In the
+acceptance geometry (about 8200 plain rows, 240 system rows and 12 MiB of
+unrelated translations) a constructor plus a two-file `release` reads well
+under 512 KiB even from a stream that returns 997 bytes at a time.
