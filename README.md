@@ -196,6 +196,73 @@ the medium accepts further group edits. A successful `edit_field_catalog`
 retires the journal, so a later `open_field_catalog` reads the committed
 medium directly and returned edits stay visible across reopen.
 
+## Plural catalogs with fallback and device export
+
+`PluralCatalog(primary, fallback)` serves count-dependent translations from
+two caller-owned seekable MO streams. Plural entries are keyed by
+`context EOT singular NUL plural` (or `singular NUL plural` without a
+context) — the shape a plain `Catalog.lookup` by the singular alone cannot
+find — and their values hold the NUL-separated plural forms. Each side
+declares its own `Plural-Forms` rule in its metadata.
+
+```python
+from catalog import PluralCatalog
+
+pc = PluralCatalog(primary_stream, fallback_stream)   # streams stay the caller's
+pc.lookup(b"item", b"items", 3, b"menu")              # bytes, b"" for empty, None absent
+pc.export_device(b"menu", [(b"item", b"items")], 2,
+                 "n==1 ? 0 : 1", "device.mo")         # True only when lossless
+```
+
+Both inputs are revision-0 GNU MO catalogs in either byte order, at most
+24 MiB and 180032 strictly sorted entries, with UTF-8 metadata; positive
+short reads are reassembled. Only the header and metadata row are read up
+front, and a side whose header or `Plural-Forms` rule is unusable is skipped
+entirely, so one bad input never blocks the healthy one. The rule grammar is
+the restricted device grammar: an expression is a form number or
+`condition ? expression : expression`; conditions combine parentheses,
+`!(...)`, `&&`, `||` and comparisons of `n` or `n % d` (with `d` a positive
+divisor of 600) against non-negative decimal integers using
+`== != < <= > >=`. Rules are capped at 1–8 forms, 384 ASCII bytes, 24
+comparisons, 4 conditional levels and 8 parenthesis levels, and every form
+number must fit the declared count.
+
+`lookup(singular, plural, n, context=None)` takes a count `n` in
+0..1000000000 and non-empty UTF-8 originals/context of at most 255 bytes
+each (no NUL or EOT; violations raise `ValueError`). Each available side
+selects the form with its own rule for the same count and is searched with
+the exact context and original pair; the primary is tried first. A missing
+row, a row that cannot be read in full, more forms than declared, a missing
+selected form or a non-UTF-8 selected form all defer to the fallback, while
+a broken sibling form in the same row never blocks the healthy forms. An
+explicit empty form is `b""`; `None` means neither side could serve the
+count. No failure is cached, so one bad row or input never makes the
+remaining healthy forms unqueryable, and `Catalog.lookup` keeps its
+singular/context behavior for non-plural entries.
+
+`export_device(context, keys, nplurals, expression, dest)` answers whether a
+legacy terminal that knows exactly one plural rule can serve a context
+losslessly. `keys` holds 1–16 `(singular, plural)` pairs whose singulars
+differ within the context; the device rule must satisfy the grammar above
+and be readable as a Python 3.11 `gettext.GNUTranslations` `Plural-Forms`
+header. The destination path is replaced and `True` returned only when every
+pair has a translation for every legal count and every two counts the device
+maps to the same form yield identical translation bytes. The product is a
+standalone GNU MO holding exactly those entries plus the UTF-8 and
+device-rule metadata — including declared device forms no legal count uses,
+kept as empty translations, and trailing explicit empty forms that still
+read back as empty strings — so `GNUTranslations` alone reproduces the
+results per the device rule. Missing translations or a conflicting device
+form return `False` and leave the destination byte-identical; invalid call
+arguments raise `ValueError`.
+
+Neither input is ever scanned whole: one lookup or export (including object
+construction) reads only the header, the metadata rows and the
+O(log entries) probe ranges of the rows it touches — well under 64 KiB in
+the ~8200-row / 12 MiB acceptance geometry, where an export also finishes
+far within its 3-second budget in a standalone Python 3.11 process.
+
+
 
 
 

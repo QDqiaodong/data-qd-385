@@ -36,9 +36,21 @@ tables, original strings and unchanged translations; a checksummed
 write-ahead journal in the dedicated workdir makes a mid-edit power loss
 bootable read-only as one consistent whole group, and recovery replays the
 journal forward until the plain medium matches that view.
+
+``PluralCatalog`` serves count-dependent translations from two caller-owned
+seekable MO streams (a primary and a fallback) whose plural entries are
+keyed by ``context EOT singular NUL plural`` and whose values hold the
+NUL-separated plural forms.  Each side applies its own ``Plural-Forms``
+rule; a side with an unusable header or rule is skipped, and per form a
+missing/unreadable row, too many forms, a missing selected form or a
+non-UTF-8 selected form defers to the other side.  ``export_device``
+delivers a standalone GNU MO for a legacy terminal that knows a single
+plural rule, but only when the rule classifies every legal count
+losslessly for the requested originals.
 """
 
 import bisect
+import gettext
 import hashlib
 import hmac
 import io
@@ -2764,3 +2776,638 @@ def recover_field_catalog(medium, workdir):
             _apply_field_journal(medium, workdir, journal)
 
     return open_field_catalog(medium, workdir)
+
+
+# ---------------------------------------------------------------------------
+# Plural catalogs with a fallback and lossless legacy-device export
+#
+# ``PluralCatalog(primary, fallback)`` serves count-dependent translations
+# from two caller-owned seekable MO streams.  Plural entries are keyed by
+# ``context EOT singular NUL plural`` (or ``singular NUL plural`` without a
+# context) and their values hold the NUL-separated plural forms.  Each side
+# is opened lazily: only the 28-byte header and the metadata row are read up
+# front, and a side whose header or ``Plural-Forms`` rule is unusable is
+# simply skipped, so one bad input never blocks the healthy one.  Lookups
+# evaluate each side's own plural rule for the requested count and fall back
+# per form: a missing row, an unreadable row, more forms than declared, a
+# missing selected form or a non-UTF-8 selected form all defer to the other
+# side.  Neither input is ever scanned whole, so a single lookup or export
+# touches only a handful of small ranges.
+#
+# ``export_device`` answers whether a legacy terminal that knows exactly one
+# plural rule can serve a context losslessly: only when every requested
+# original pair has a translation for every legal count and no device form
+# would have to carry two different byte strings does it atomically replace
+# the destination with a standalone GNU MO holding exactly those entries
+# plus the UTF-8 and device-rule metadata.
+# ---------------------------------------------------------------------------
+
+MAX_PLURAL_FORMS = 8
+MAX_PLURAL_COUNT = 1000000000
+
+_PLURAL_MAX_EXPRESSION = 384
+_PLURAL_MAX_COMPARISONS = 24
+_PLURAL_MAX_TERNARY_DEPTH = 4
+_PLURAL_MAX_PAREN_DEPTH = 8
+_PLURAL_MODULO_BASE = 600
+_PLURAL_MAX_METADATA = 8192
+_PLURAL_MAX_PART = 255
+_PLURAL_WHITESPACE = " \t\r\n"
+_PLURAL_TWO_CHAR_OPS = ("==", "!=", "<=", ">=", "&&", "||")
+_PLURAL_RELATIONS = ("==", "!=", "<", "<=", ">", ">=")
+
+
+def _tokenize_plural_expression(text):
+    """Split a validated-ASCII plural rule into ``(kind, value)`` tokens."""
+    tokens = []
+    i = 0
+    end = len(text)
+    while i < end:
+        ch = text[i]
+        if ch in _PLURAL_WHITESPACE:
+            i += 1
+            continue
+        if "0" <= ch <= "9":
+            j = i + 1
+            while j < end and "0" <= text[j] <= "9":
+                j += 1
+            tokens.append(("num", int(text[i:j])))
+            i = j
+            continue
+        if ch == "n":
+            tokens.append(("n", None))
+            i += 1
+            continue
+        if text[i:i + 2] in _PLURAL_TWO_CHAR_OPS:
+            tokens.append((text[i:i + 2], None))
+            i += 2
+            continue
+        if ch in "%<>()?!:":
+            tokens.append((ch, None))
+            i += 1
+            continue
+        raise ValueError("invalid character %r in plural expression" % ch)
+    tokens.append(("end", None))
+    return tokens
+
+
+class _PluralExpressionParser:
+    """Recursive-descent parser for the restricted plural rule grammar.
+
+    expression := number | condition '?' expression ':' expression
+    condition  := conjunction ('||' conjunction)*
+    conjunction:= unary ('&&' unary)*
+    unary      := '(' condition ')' | '!(' condition ')' | comparison
+    comparison := ('n' | 'n' '%' number) relop number
+    """
+
+    def __init__(self, text, nplurals):
+        self.tokens = _tokenize_plural_expression(text)
+        self.pos = 0
+        self.nplurals = nplurals
+        self.comparisons = 0
+        self.constants = []     # constants compared against bare ``n``
+
+    def peek(self):
+        return self.tokens[self.pos][0]
+
+    def advance(self):
+        token = self.tokens[self.pos]
+        self.pos += 1
+        return token
+
+    def expect(self, kind, what):
+        if self.peek() != kind:
+            raise ValueError("expected %s in plural expression" % what)
+        self.advance()
+
+    def parse(self):
+        node = self.parse_expression(1)
+        if self.peek() != "end":
+            raise ValueError("trailing tokens in plural expression")
+        return node
+
+    def parse_expression(self, depth):
+        if self.peek() == "num":
+            value = self.advance()[1]
+            if value >= self.nplurals:
+                raise ValueError("plural form index outside declared range")
+            return ("index", value)
+        if depth > _PLURAL_MAX_TERNARY_DEPTH:
+            raise ValueError("plural expression nests conditionals too deeply")
+        condition = self.parse_condition(0)
+        self.expect("?", "'?'")
+        if_true = self.parse_expression(depth + 1)
+        self.expect(":", "':'")
+        if_false = self.parse_expression(depth + 1)
+        return ("ternary", condition, if_true, if_false)
+
+    def parse_condition(self, paren_depth):
+        node = self.parse_conjunction(paren_depth)
+        while self.peek() == "||":
+            self.advance()
+            node = ("or", node, self.parse_conjunction(paren_depth))
+        return node
+
+    def parse_conjunction(self, paren_depth):
+        node = self.parse_unary(paren_depth)
+        while self.peek() == "&&":
+            self.advance()
+            node = ("and", node, self.parse_unary(paren_depth))
+        return node
+
+    def parse_unary(self, paren_depth):
+        kind = self.peek()
+        if kind == "(" or kind == "!":
+            if paren_depth + 1 > _PLURAL_MAX_PAREN_DEPTH:
+                raise ValueError("plural condition parentheses nest too deeply")
+            self.advance()
+            if kind == "!":
+                self.expect("(", "'(' after '!'")
+            node = self.parse_condition(paren_depth + 1)
+            self.expect(")", "')'")
+            return ("not", node) if kind == "!" else node
+        return self.parse_comparison()
+
+    def parse_comparison(self):
+        self.expect("n", "'n'")
+        modulo = None
+        if self.peek() == "%":
+            self.advance()
+            kind, modulo = self.advance()
+            if kind != "num":
+                raise ValueError("expected decimal modulo in plural expression")
+            if modulo < 1 or _PLURAL_MODULO_BASE % modulo:
+                raise ValueError("plural modulo must be a divisor of 600")
+        if self.peek() not in _PLURAL_RELATIONS:
+            raise ValueError("expected comparison in plural expression")
+        op = self.advance()[0]
+        kind, value = self.advance()
+        if kind != "num":
+            raise ValueError("expected decimal constant in plural expression")
+        self.comparisons += 1
+        if self.comparisons > _PLURAL_MAX_COMPARISONS:
+            raise ValueError("too many comparisons in plural expression")
+        if modulo is None:
+            self.constants.append(value)
+        return ("cmp", modulo, op, value)
+
+
+def _compile_plural_node(node):
+    if node[0] == "index":
+        return str(node[1])
+    _, condition, if_true, if_false = node
+    return "(%s if %s else %s)" % (
+        _compile_plural_node(if_true),
+        _compile_plural_condition(condition),
+        _compile_plural_node(if_false))
+
+
+def _compile_plural_condition(node):
+    tag = node[0]
+    if tag == "cmp":
+        _, modulo, op, value = node
+        left = "n" if modulo is None else "(n%%%d)" % modulo
+        return "(%s%s%d)" % (left, op, value)
+    if tag == "and" or tag == "or":
+        return "(%s %s %s)" % (_compile_plural_condition(node[1]), tag,
+                               _compile_plural_condition(node[2]))
+    _, inner = node
+    return "(not %s)" % _compile_plural_condition(inner)
+
+
+def _compile_plural_rule(expression, nplurals):
+    """Validate rule text and return ``(select, bare-n constants)``.
+
+    ``select(n)`` maps a count to a form index in ``range(nplurals)``.  The
+    grammar, size and nesting limits are the restricted device grammar; any
+    violation raises ``ValueError``.
+    """
+    if not isinstance(expression, str) or not expression.isascii():
+        raise ValueError("plural expression must be ASCII text")
+    if len(expression) > _PLURAL_MAX_EXPRESSION:
+        raise ValueError("plural expression exceeds 384 bytes")
+    if not 1 <= nplurals <= MAX_PLURAL_FORMS:
+        raise ValueError("declared plural form count outside 1..8")
+    parser = _PluralExpressionParser(expression, nplurals)
+    node = parser.parse()
+    source = _compile_plural_node(node)
+    select = eval(  # the AST only ever yields ``n``, digits and operators
+        compile("lambda n: %s" % source, "<plural-forms>", "eval"),
+        {"__builtins__": {}}, {})
+    return select, parser.constants
+
+
+def _class_representatives(constants, limit=MAX_PLURAL_COUNT):
+    """Counts hitting every (comparison region, mod-600 class) combination.
+
+    A rule's outcome depends on ``n`` only through comparisons against bare
+    ``n`` (which change truth value only at ``c-1``, ``c`` and ``c+1`` around
+    each constant ``c``) and through ``n mod d`` with ``d`` dividing 600
+    (which depends on ``n mod 600`` alone).  Walking every critical point
+    plus 600 consecutive counts inside each gap therefore visits every
+    distinct classification any of the rules can produce on
+    ``[0, limit]``.
+    """
+    points = set()
+    for constant in constants:
+        for value in (constant - 1, constant, constant + 1):
+            if 0 <= value <= limit:
+                points.add(value)
+    representatives = set(points)
+    intervals = []
+    previous = -1
+    for point in sorted(points):
+        if previous + 1 <= point - 1:
+            intervals.append((previous + 1, point - 1))
+        previous = point
+    if previous + 1 <= limit:
+        intervals.append((previous + 1, limit))
+    for low, high in intervals:
+        stop = min(low + _PLURAL_MODULO_BASE, high + 1)
+        representatives.update(range(low, stop))
+    return sorted(representatives)
+
+
+class _SeekableReader:
+    """Seekable adapter reassembling positive short reads from a stream."""
+
+    __slots__ = ("_source",)
+
+    def __init__(self, source):
+        self._source = source
+
+    def seek(self, offset, whence=os.SEEK_SET):
+        return self._source.seek(offset, whence)
+
+    def read(self, length=-1):
+        if length is None or length < 0:
+            chunks = []
+            while True:
+                chunk = self._source.read(1 << 20)
+                if not chunk:
+                    return b"".join(chunks)
+                chunks.append(chunk)
+        out = bytearray()
+        while len(out) < length:
+            chunk = self._source.read(length - len(out))
+            if not chunk:
+                break
+            if len(chunk) > length - len(out):
+                chunk = chunk[:length - len(out)]
+            out.extend(chunk)
+        return bytes(out)
+
+
+def _metadata_declares_utf8(content_type):
+    for part in content_type.split(";"):
+        name, sep, value = part.partition("=")
+        if sep and name.strip().lower() == "charset":
+            return value.strip().strip('"').lower() == "utf-8"
+    return False
+
+
+def _parse_plural_metadata(metadata):
+    """Compile the ``Plural-Forms`` rule from decoded MO metadata."""
+    headers = {}
+    for line in metadata.split("\n"):
+        name, colon, value = line.partition(":")
+        if colon:
+            headers.setdefault(name.strip().lower(), value.strip())
+    if not _metadata_declares_utf8(headers.get("content-type", "")):
+        raise InvalidCatalog("MO metadata does not declare UTF-8")
+    forms = headers.get("plural-forms")
+    if forms is None:
+        raise InvalidCatalog("MO metadata declares no Plural-Forms")
+    nplurals = None
+    expression = None
+    for segment in forms.split(";"):
+        segment = segment.strip()
+        if not segment:
+            continue
+        name, sep, value = segment.partition("=")
+        name = name.strip().lower()
+        if name == "nplurals":
+            value = value.strip()
+            if not sep or not value.isascii() or not value.isdigit():
+                raise InvalidCatalog("invalid nplurals in Plural-Forms")
+            nplurals = int(value)
+        elif name == "plural":
+            if not sep:
+                raise InvalidCatalog("invalid plural in Plural-Forms")
+            expression = value.strip()
+    if nplurals is None or expression is None:
+        raise InvalidCatalog("incomplete Plural-Forms metadata")
+    select, constants = _compile_plural_rule(expression, nplurals)
+    return nplurals, select, constants
+
+
+class _PluralSide:
+    """One lazily opened MO input together with its own plural rule."""
+
+    __slots__ = ("catalog", "nplurals", "select", "constants")
+
+    def __init__(self, source):
+        catalog = Catalog(_SeekableReader(source))
+        if catalog.size > MAX_CATALOG_SIZE:
+            raise InvalidCatalog("MO exceeds 24 MiB")
+        if catalog.count > MAX_CATALOG_ENTRIES:
+            raise InvalidCatalog("MO entry count exceeds 180032")
+        if catalog.count == 0:
+            raise InvalidCatalog("MO has no metadata row")
+        if catalog.entry(catalog.keys, 0) != b"":
+            raise InvalidCatalog("MO has no metadata row")
+        length, _offset = struct.unpack(
+            catalog.order + "2I", catalog.read(catalog.values, 8))
+        if length > _PLURAL_MAX_METADATA:
+            raise InvalidCatalog("MO metadata exceeds 8 KiB")
+        metadata = catalog.entry(catalog.values, 0).decode("utf-8")
+        self.catalog = catalog
+        self.nplurals, self.select, self.constants = \
+            _parse_plural_metadata(metadata)
+
+
+def _side_row_forms(side, wanted):
+    """NUL-split forms of the row, or ``None`` when the row is unusable.
+
+    A missing row, a row that cannot be read in full and a row carrying
+    more forms than the side declares are all unusable; the caller then
+    defers to the other side.  No failure state is cached, so one bad row
+    never blocks healthy rows on the same object.
+    """
+    catalog = side.catalog
+    low, high = 0, catalog.count
+    try:
+        while low < high:
+            middle = (low + high) // 2
+            actual = catalog.entry(catalog.keys, middle)
+            if actual == wanted:
+                value = catalog.entry(catalog.values, middle)
+                forms = value.split(b"\x00")
+                if len(forms) > side.nplurals:
+                    return None
+                return forms
+            if actual < wanted:
+                low = middle + 1
+            else:
+                high = middle
+    except (InvalidCatalog, OSError):
+        return None
+    return None
+
+
+def _pick_form(forms, index, utf8_cache):
+    """Selected form bytes, or ``None`` when missing or not valid UTF-8.
+
+    Only the selected form is inspected: a broken sibling form elsewhere in
+    the row never blocks the healthy forms.
+    """
+    if forms is None or index >= len(forms):
+        return None
+    form = forms[index]
+    valid = utf8_cache.get(index)
+    if valid is None:
+        try:
+            form.decode("utf-8")
+            valid = True
+        except UnicodeDecodeError:
+            valid = False
+        utf8_cache[index] = valid
+    return form if valid else None
+
+
+def _check_plural_count(n):
+    if isinstance(n, bool) or not isinstance(n, int):
+        raise ValueError("count must be an integer")
+    if not 0 <= n <= MAX_PLURAL_COUNT:
+        raise ValueError("count outside 0..1000000000")
+    return n
+
+
+def _check_plural_part(value, name):
+    if not isinstance(value, bytes) or not value:
+        raise ValueError("%s must be non-empty bytes" % name)
+    if len(value) > _PLURAL_MAX_PART:
+        raise ValueError("%s exceeds 255 bytes" % name)
+    if b"\x00" in value or b"\x04" in value:
+        raise ValueError("%s must not contain NUL or EOT" % name)
+    try:
+        value.decode("utf-8")
+    except UnicodeDecodeError:
+        raise ValueError("%s must be valid UTF-8" % name)
+    return value
+
+
+def _check_plural_keys(keys):
+    if not isinstance(keys, (list, tuple)) or not 1 <= len(keys) <= 16:
+        raise ValueError("keys must hold 1..16 original pairs")
+    pairs = []
+    singulars = set()
+    for item in keys:
+        if not isinstance(item, (list, tuple)) or len(item) != 2:
+            raise ValueError("each key must be a (singular, plural) pair")
+        singular = _check_plural_part(item[0], "singular")
+        plural = _check_plural_part(item[1], "plural")
+        if singular in singulars:
+            raise ValueError("singular originals must differ within a context")
+        singulars.add(singular)
+        pairs.append((singular, plural))
+    return pairs
+
+
+def _check_plural_expression_text(expression):
+    if isinstance(expression, (bytes, bytearray)):
+        try:
+            expression = bytes(expression).decode("ascii")
+        except UnicodeDecodeError:
+            raise ValueError("device plural rule must be ASCII text")
+    if not isinstance(expression, str):
+        raise ValueError("device plural rule must be text")
+    return expression.strip()
+
+
+def _build_mo_image(entries):
+    """Canonical little-endian revision-0 MO from (key, value) byte pairs."""
+    entries = sorted(entries)
+    count = len(entries)
+    keys_off = 28
+    values_off = keys_off + 8 * count
+    pool_off = values_off + 8 * count
+    tables = bytearray()
+    pool = bytearray()
+    for column in (0, 1):
+        for entry in entries:
+            text = entry[column]
+            tables.extend(struct.pack("<2I", len(text), pool_off + len(pool)))
+            pool.extend(text)
+            pool.append(0)
+    header = struct.pack("<7I", 0x950412DE, 0, count, keys_off, values_off,
+                         0, 0)
+    return header + bytes(tables) + bytes(pool)
+
+
+def _device_metadata(nplurals, expression):
+    return (b"Content-Type: text/plain; charset=UTF-8\n"
+            b"Plural-Forms: nplurals=" + str(nplurals).encode("ascii") +
+            b"; plural=" + expression.encode("ascii") + b";\n")
+
+
+def _check_device_rule_readable(nplurals, expression, select, representatives):
+    """Require the device rule to survive ``gettext.GNUTranslations``.
+
+    The composed ``Plural-Forms`` header must parse under Python 3.11
+    gettext and classify every representative count exactly as the
+    validated device grammar does, otherwise the exported catalog could
+    not reproduce the device rule.
+    """
+    metadata = _device_metadata(nplurals, expression)
+    try:
+        reader = gettext.GNUTranslations(
+            io.BytesIO(_build_mo_image([(b"", metadata)])))
+        gettext_select = reader.plural
+        for n in representatives:
+            if gettext_select(n) != select(n):
+                raise ValueError(
+                    "device rule classifies counts differently under gettext")
+    except ValueError:
+        raise
+    except Exception as exc:
+        raise ValueError(
+            "device rule is not readable by GNUTranslations") from exc
+
+
+def _replace_file(dest, data):
+    """Atomically replace the path ``dest`` with ``data``."""
+    directory = os.path.dirname(os.path.abspath(os.fspath(dest)))
+    fd, temporary = tempfile.mkstemp(prefix=".plural-device-", dir=directory)
+    try:
+        with os.fdopen(fd, "wb", closefd=True) as handle:
+            handle.write(data)
+        os.replace(temporary, dest)
+    except BaseException:
+        try:
+            os.unlink(temporary)
+        except OSError:
+            pass
+        raise
+
+
+class PluralCatalog:
+    """Count-dependent lookups across a primary and a fallback MO catalog.
+
+    Both inputs are caller-owned seekable binary streams (positive short
+    reads are reassembled) holding revision-0 GNU MO catalogs of at most
+    24 MiB and 180032 strictly sorted entries.  A side whose header,
+    metadata or ``Plural-Forms`` rule is unusable is skipped entirely, so
+    one bad input never makes the healthy side's forms unqueryable.
+    """
+
+    def __init__(self, primary, fallback):
+        self._primary = self._open(primary)
+        self._fallback = self._open(fallback)
+
+    @staticmethod
+    def _open(source):
+        try:
+            return _PluralSide(source)
+        except (OSError, ValueError):
+            return None
+
+    def lookup(self, singular, plural, n, context=None):
+        """Translation for ``n`` items, ``b""`` for empty, ``None`` absent.
+
+        Each available side selects the form with its own rule for the same
+        count and is searched with the exact context and original pair
+        (``context EOT singular NUL plural``).  The primary is tried first;
+        a missing or unusable row, a missing selected form or a non-UTF-8
+        selected form defers to the fallback.  An explicit empty form is
+        ``b""``; ``None`` means neither side could serve the count.
+        """
+        _check_plural_count(n)
+        singular = _check_plural_part(singular, "singular")
+        plural = _check_plural_part(plural, "plural")
+        original = singular + b"\x00" + plural
+        if context is not None:
+            context = _check_plural_part(context, "context")
+            wanted = context + b"\x04" + original
+        else:
+            wanted = original
+        for side in (self._primary, self._fallback):
+            if side is None:
+                continue
+            result = _pick_form(_side_row_forms(side, wanted),
+                                side.select(n), {})
+            if result is not None:
+                return result
+        return None
+
+    def export_device(self, context, keys, nplurals, expression, dest):
+        """Deliver a standalone GNU MO for a single-rule legacy terminal.
+
+        ``keys`` holds 1..16 ``(singular, plural)`` pairs whose singulars
+        differ within ``context``; ``nplurals`` and ``expression`` describe
+        the device's only plural rule, which must satisfy the restricted
+        grammar and be readable as a Python 3.11 ``gettext.GNUTranslations``
+        ``Plural-Forms`` header.  The export replaces ``dest`` and returns
+        ``True`` only when every pair has a translation for every legal
+        count and every two counts the device maps to the same form yield
+        identical translation bytes.  Declared device forms no legal count
+        uses are kept as empty translations.  On any gap or conflict the
+        destination is left byte-identical and ``False`` is returned;
+        invalid call arguments raise ``ValueError``.
+        """
+        context = _check_plural_part(context, "context")
+        pairs = _check_plural_keys(keys)
+        if isinstance(nplurals, bool) or not isinstance(nplurals, int) \
+                or not 1 <= nplurals <= MAX_PLURAL_FORMS:
+            raise ValueError("nplurals must be an integer in 1..8")
+        expression = _check_plural_expression_text(expression)
+        select, device_constants = _compile_plural_rule(expression, nplurals)
+        device_reps = _class_representatives(device_constants)
+        _check_device_rule_readable(nplurals, expression, select, device_reps)
+        if not isinstance(dest, (str, os.PathLike)):
+            raise ValueError("dest must be a filesystem path")
+
+        constants = list(device_constants)
+        for side in (self._primary, self._fallback):
+            if side is not None:
+                constants.extend(side.constants)
+        marks = set()
+        for n in _class_representatives(constants):
+            marks.add((
+                select(n),
+                self._primary.select(n) if self._primary is not None else None,
+                self._fallback.select(n)
+                if self._fallback is not None else None,
+            ))
+
+        rows = []
+        for singular, plural in pairs:
+            wanted = context + b"\x04" + singular + b"\x00" + plural
+            primary_forms = _side_row_forms(self._primary, wanted) \
+                if self._primary is not None else None
+            fallback_forms = _side_row_forms(self._fallback, wanted) \
+                if self._fallback is not None else None
+            primary_utf8, fallback_utf8 = {}, {}
+            delivered = {}
+            for device_index, primary_index, fallback_index in marks:
+                value = None
+                if primary_index is not None:
+                    value = _pick_form(primary_forms, primary_index,
+                                       primary_utf8)
+                if value is None and fallback_index is not None:
+                    value = _pick_form(fallback_forms, fallback_index,
+                                       fallback_utf8)
+                if value is None:
+                    return False
+                previous = delivered.setdefault(device_index, value)
+                if previous != value:
+                    return False
+            forms = [delivered.get(index, b"") for index in range(nplurals)]
+            rows.append((wanted, b"\x00".join(forms)))
+
+        image = _build_mo_image(
+            [(b"", _device_metadata(nplurals, expression))] + rows)
+        Catalog(io.BytesIO(image)).validate()
+        _replace_file(dest, image)
+        return True
